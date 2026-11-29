@@ -7,7 +7,8 @@ text and file sharing (Paste) with memory-only, forward-secret group chat for
 2–20 people (Null Chat). This report describes its design, threat model,
 protocols, server and client hardening, and build and deployment pipeline, and
 reports ProVerif models of the chat protocol's core, fuzzing results, and
-performance measurements.
+performance measurements. Project page:
+[nulliance.com/work/nullbin](https://nulliance.com/work/nullbin/).
 
 This is a technical report written by the system's developer. It has not been
 peer reviewed, and Nullbin has not yet had an independent security audit.
