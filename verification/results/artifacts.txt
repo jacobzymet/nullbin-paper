@@ -1,0 +1,6 @@
+nullbin-api 7868540 B
+nullbin-combined 9769084 B
+nullbin-cli 7577724 B
+app.js 755784 B, gzip -9 266703 B
+app.css 292850 B, gzip -9 42804 B
+index.html 55750 B, gzip -9 12757 B

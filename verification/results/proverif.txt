@@ -1,0 +1,4 @@
+outsider 9 queries 8.4 s
+member 9 queries 12.9 s
+password 10 queries 9.6 s
+split 7 queries 1.1 s

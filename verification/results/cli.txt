@@ -1,0 +1,100 @@
+== run 1
+argon2id: 429.1 ms (median of 5)
+encrypt: 493.3 MiB/s (median of 5), blob 104891246 B
+direct: 515.1 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 491.1 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 2
+argon2id: 431.5 ms (median of 5)
+encrypt: 480.4 MiB/s (median of 5), blob 104891246 B
+direct: 501.8 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 478.6 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 3
+argon2id: 432.0 ms (median of 5)
+encrypt: 464.0 MiB/s (median of 5), blob 104891246 B
+direct: 527.2 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 463.0 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 4
+argon2id: 490.2 ms (median of 5)
+encrypt: 433.0 MiB/s (median of 5), blob 104891246 B
+direct: 471.7 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 425.1 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 5
+argon2id: 475.0 ms (median of 5)
+encrypt: 436.2 MiB/s (median of 5), blob 104891246 B
+direct: 464.4 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 440.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 6
+argon2id: 533.8 ms (median of 5)
+encrypt: 483.6 MiB/s (median of 5), blob 104891246 B
+direct: 465.9 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 447.4 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 7
+argon2id: 511.7 ms (median of 5)
+encrypt: 437.0 MiB/s (median of 5), blob 104891246 B
+direct: 437.0 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 431.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 8
+argon2id: 537.2 ms (median of 5)
+encrypt: 442.3 MiB/s (median of 5), blob 104891246 B
+direct: 441.1 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 374.8 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 9
+argon2id: 567.4 ms (median of 5)
+encrypt: 390.5 MiB/s (median of 5), blob 104891246 B
+direct: 412.8 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 437.3 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 10
+argon2id: 506.1 ms (median of 5)
+encrypt: 472.1 MiB/s (median of 5), blob 104891246 B
+direct: 461.2 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 424.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 11
+argon2id: 534.1 ms (median of 5)
+encrypt: 432.1 MiB/s (median of 5), blob 104891246 B
+direct: 458.0 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 428.1 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 12
+argon2id: 563.4 ms (median of 5)
+encrypt: 399.8 MiB/s (median of 5), blob 104891246 B
+direct: 414.7 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 358.3 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 13
+argon2id: 568.8 ms (median of 5)
+encrypt: 445.5 MiB/s (median of 5), blob 104891246 B
+direct: 459.3 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 409.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 14
+argon2id: 542.8 ms (median of 5)
+encrypt: 446.4 MiB/s (median of 5), blob 104891246 B
+direct: 468.2 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 317.0 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 15
+argon2id: 732.3 ms (median of 5)
+encrypt: 300.1 MiB/s (median of 5), blob 104891246 B
+direct: 334.6 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 362.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 16
+argon2id: 568.3 ms (median of 5)
+encrypt: 439.9 MiB/s (median of 5), blob 104891246 B
+direct: 436.7 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 412.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 17
+argon2id: 478.8 ms (median of 5)
+encrypt: 467.5 MiB/s (median of 5), blob 104891246 B
+direct: 462.3 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 427.3 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 18
+argon2id: 523.3 ms (median of 5)
+encrypt: 428.6 MiB/s (median of 5), blob 104891246 B
+direct: 470.4 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 437.3 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 19
+argon2id: 484.7 ms (median of 5)
+encrypt: 442.3 MiB/s (median of 5), blob 104891246 B
+direct: 495.9 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 368.2 MiB/s, 326.4 MiB allocated (medians of 5)
+== run 20
+argon2id: 543.0 ms (median of 5)
+encrypt: 391.0 MiB/s (median of 5), blob 104891246 B
+direct: 410.7 MiB/s, 212.5 MiB allocated (medians of 5)
+stallReader: 362.6 MiB/s, 326.4 MiB allocated (medians of 5)

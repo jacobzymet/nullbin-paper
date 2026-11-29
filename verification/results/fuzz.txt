@@ -1,0 +1,8 @@
+FuzzHandler fuzz: elapsed: 21s, execs: 387817 (0/sec), new interesting: 224 (total: 248)
+FuzzClientIP fuzz: elapsed: 21s, execs: 1589605 (0/sec), new interesting: 355 (total: 359)
+FuzzParseChunkIndex fuzz: elapsed: 20s, execs: 1816189 (88904/sec), new interesting: 22 (total: 34)
+FuzzValidID fuzz: elapsed: 20s, execs: 4670350 (246642/sec), new interesting: 30 (total: 34)
+FuzzParseLink fuzz: elapsed: 21s, execs: 7265384 (261825/sec), new interesting: 324 (total: 327)
+FuzzParsePrefix fuzz: elapsed: 20s, execs: 4343235 (225978/sec), new interesting: 10 (total: 14)
+FuzzDecodeBlob fuzz: elapsed: 20s, execs: 4618209 (211991/sec), new interesting: 19 (total: 21)
+FuzzSanitizeFilename fuzz: elapsed: 21s, execs: 1803328 (0/sec), new interesting: 142 (total: 146)

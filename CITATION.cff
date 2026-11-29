@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as follows."
+title: "Nullbin: Ephemeral Encrypted Sharing and Bounded Group Messaging with a Small Trusted Base"
+authors:
+  - family-names: Zymet
+    given-names: Jacob
+version: "0.1.0"
+date-released: 2026-11-30
+url: "https://github.com/jacobzymet/nullbin-paper"
+license: "CC-BY-4.0"
+preferred-citation:
+  type: report
+  title: "Nullbin: Ephemeral Encrypted Sharing and Bounded Group Messaging with a Small Trusted Base"
+  authors:
+    - family-names: Zymet
+      given-names: Jacob
+  institution:
+    name: Nulliance
+  year: 2026
+  month: 11
+  url: "https://github.com/jacobzymet/nullbin-paper"

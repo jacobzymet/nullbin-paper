@@ -1,0 +1,1251 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.26in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\definecolor{linkblue}{RGB}{0,84,166}
+\usepackage{graphicx}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{xurl}
+\usepackage{ragged2e}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={Nullbin: Ephemeral Encrypted Sharing and Bounded Group Messaging with a Small Trusted Base},
+  pdfauthor={Jacob Zymet},
+  pdfsubject={Nullbin: nullbin-server and nullbin-cli},
+  pdfkeywords={end-to-end encryption, pastebin, group messaging, Padme, ProVerif, Go}
+}
+
+\emergencystretch=1.2em
+\raggedbottom
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\title{\textbf{Nullbin: Ephemeral Encrypted Sharing and Bounded\\
+Group Messaging with a Small Trusted Base}}
+
+\author{
+  Jacob Zymet\\
+  \href{https://nulliance.com}{\includegraphics[height=\fontcharht\font`N]{nulliance-logo}\,\textcolor{linkblue}{\textit{Nulliance}}}\\
+  \code{hi@jacobzymet.com}
+}
+
+\date{Technical Report, November 2026}
+
+\begin{document}
+\maketitle
+
+% ============================================================================
+\begin{abstract}
+% ============================================================================
+Encrypted pastebins usually stop at client-side encryption: they leak payload
+length and require trusting the server that delivers their JavaScript.
+End-to-end encrypted messengers, in turn, depend on accounts, databases, and
+large, highly complex codebases. I present \textbf{Nullbin}, a self-hostable system that combines
+expiring encrypted text and file sharing (\emph{Paste}) with memory-only,
+forward-secret group chat (\emph{Null Chat}). A single Go server with no
+database and no third-party Go dependencies never sees plaintext or keys, storing
+only ciphertext, hashes of capability tokens, and the operational metadata
+needed to enforce expiry and limits. A static
+pure-Go CLI and library (\code{nullbin-cli}) also offers the Paste protocol, eliminating
+the need for browser JavaScript.
+
+Nullbin's design puts \emph{security first and simplicity second}, and covers
+five trust boundaries: (1)~Padm\'e-padded streaming XChaCha20-Poly1305
+encryption, with a pure-Go libsodium-compatible implementation checked
+against shared test vectors; (2)~a bounded group chat protocol (2--20
+members) with equivocation detection, four ProVerif models, and a
+malicious-server fuzzer; (3)~a standard-library-only backend with hard
+quotas, IPv6 \code{/48}-aware rate limits, and fair bandwidth sharing;
+(4)~matching hostile-content defenses in the browser and the terminal; and
+(5)~reproducible builds and Sigstore-verified updates. I quantify Padm\'e
+overhead and Null Chat capacity, and report which design changes came out of
+adversarial review by a swarm of AI agents.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+Engineers, incident responders, and journalists often need to exchange
+short-lived secrets such as API credentials, diagnostic logs, and key material,
+or to coordinate briefly, without creating accounts, running databases, or
+trusting a third-party service with information in plaintext. Existing end-to-end encrypted
+(E2EE) tools fall short of this in different ways. Lightweight browser
+pastebins (e.g., PrivateBin~\cite{privatebin}, Firefox Send~\cite{firefoxsend})
+keep a random key in the URL fragment and encrypt in the browser, but they leak
+payload length (exactly, or after compression, as in PrivateBin's unpadded
+zlib-then-AES-GCM format), and their users must trust the frontend host not to
+serve malicious JavaScript (a native client such as \code{ffsend}~\cite{ffsend}
+removes that trust, but not the length leak). Hostile content is a further
+risk for any such tool: a decrypted payload can target image decoders, the DOM,
+or a terminal, for example with Trojan Source~\cite{trojansource} characters. At the other end, full-featured E2EE
+messengers such as Signal~\cite{signaldocs} and Matrix~\cite{matrixspec} deliver strong group
+cryptography with forward secrecy (only ``partial'' in Matrix's Megolm), but tie it to persistent identities, server databases, account systems, and
+large dependency graphs. This trusted computing base (TCB) is much larger than a
+short-lived, self-hosted sharing tool requires. MLS~\cite{rfc9420} standardizes
+scalable group key agreement, though it is a protocol and not an application
+(\S\ref{sec:related}).
+
+Nullbin takes a different route, designing Paste and Null Chat as one
+system, from the wire formats and protocol models to the clients and
+deployment tooling. Paste hides payload size and can be used without browser
+JavaScript through \code{nullbin-cli}; Null Chat targets small, short-lived
+rooms with a fixed membership cap and memory-only server state.
+
+\paragraph{Design Philosophy.}
+Nullbin's design follows a strict priority order: \emph{security first, then
+simplicity}. Whenever a feature
+creates ambiguous cryptographic revocation semantics or unbounded server state,
+Nullbin forbids the combination outright, for example by mutually excluding
+encrypted discussions from burn-after-reading and per-recipient links, never
+reusing Null Chat slots, and bounding every paste, room, comment, and rate-limit
+table. The result is a thin-server, thick-client architecture: the Go backend is a small, zero-dependency ciphertext store and
+resource-isolation boundary (6,183 non-test~LOC across 20 files), while nearly all
+cryptographic, protocol state-machine, parsing, and verification logic runs
+client-side, mostly in the user's browser (10,548 non-test~LOC of TypeScript)
+and, for Paste workflows, in \code{nullbin-cli}.
+
+\paragraph{Development Process.}
+Nullbin was largely implemented with the help of AI coding agents, mainly using
+Gemini~4 Neon and Claude Opus~5.5 through Antigravity and Claude Code (respectively), which contributed to the initial code and
+took part in hardening. Adversarial security review, penetration testing, and
+vulnerability hunting relied mainly on the GLM~5.3 and DeepSeek~V4.1 Flash~1017 open weight models, and many of the mechanisms in \S\ref{sec:audit} came out of those rounds. Working this way not only allowed for rapid development, but also let a single developer run many cycles of review, fix, and retest.
+
+\paragraph{Contributions.}
+This paper describes the design, protocol models, and implementation of
+Nullbin across \code{nullbin-server} (v0.6.1, commit \code{180413c}) and
+\code{nullbin-cli} (commit \code{99ed6e0}):
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Cross-Runtime Paste Protocol (\S\ref{sec:paste}):} A Padm\'e-padded
+        streaming AEAD format (v2) with password-augmented BLAKE2b/Argon2id key
+        derivation, per-recipient revocable capability links, deterministic
+        stored ZIP bundling, and a zero-CGO pure-Go libsodium implementation
+        verified byte-for-byte against browser-generated canonical test vectors.
+  \item \textbf{Null Chat v3 \& Protocol Models (\S\ref{sec:chat}):} A
+        memory-only forward-secret group chat protocol using separate room/roster
+        keys, dual inner/outer Ed25519 signatures for cloned-tab detection,
+        hash-chained \code{prev} commitments and standalone 20-slot \code{seen}
+        receipts for fork detection, Paste-bridged attachments, four ProVerif
+        models of the protocol's core (covering split detection only
+        partially), and a deterministic malicious-server fuzzer.
+  \item \textbf{Minimal-TCB Backend Engineering (\S\ref{sec:backend}):} A
+        zero-third-party-dependency Go server combining \code{os.Root}
+        filesystem confinement, durable pre-send burn reservations, IPv6
+        \code{/48} site-aware quotas, a 250\,ms fair bandwidth scheduler,
+        credential-partitioned room rate limits, and zero-identifier logging.
+  \item \textbf{Client Hardening in Browser and Terminal (\S\ref{sec:clients}):}
+        A side-by-side account of how the browser client and \code{nullbin-cli}
+        handle hostile content.
+  \item \textbf{Supply Chain and Hardening (\S\ref{sec:ops}--\S\ref{sec:audit}):}
+        Embedded source-provenance checks, egress-isolated distroless
+        containers, a Sigstore/Gitsign-verified host updater, and the design
+        changes that came out of AI-agent adversarial review.
+\end{enumerate}
+
+% ============================================================================
+\section{Threat Model and Trust Boundaries}
+\label{sec:threat}
+% ============================================================================
+Nullbin is fully open source, and no security guarantee relies on code secrecy.
+I model eight adversaries (A1--A8) and three deployment/client topologies:
+\textbf{Option~A} (single host, separate distroless frontend/proxy and
+internet-isolated API containers), \textbf{Option~B} (independently hosted
+static frontend with build-time-pinned \code{NULLBIN\_API\_ORIGIN}, plus
+API-only server), and \textbf{\code{nullbin-cli}} (locally verified static Go
+binary speaking directly to the API), illustrated in Figure~\ref{fig:arch}
+and summarized in Table~\ref{tab:threat}.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=4pt, minimum height=10.5mm},
+  client/.style={box, fill=blue!7, draw=blue!50!black},
+  proxy/.style={box, fill=orange!9, draw=orange!60!black},
+  api/.style={box, fill=teal!8, draw=teal!55!black},
+  disk/.style={box, fill=gray!10, draw=gray!60!black, minimum height=9mm},
+  zone/.style={draw, dashed, rounded corners=3pt, inner sep=5.5pt},
+  arr/.style={-{Stealth[length=2mm]}, semithick},
+  lbl/.style={font=\fontsize{6.5}{7.5}\selectfont, inner sep=1.5pt}
+]
+% --- Option A ---
+\node[client, text width=2.8cm] (a_cli) {\textbf{Browser Client}\\Keys in \texttt{\#frag};\\Trusted Types \texttt{'none'}};
+\node[proxy, text width=3.2cm, right=26mm of a_cli] (a_caddy) {\textbf{Caddy (\texttt{frontend})}\\HTTPS (h1/h2), static \texttt{/srv},\\sandboxed API CSP};
+\node[api, text width=3.1cm, right=20mm of a_caddy] (a_api) {\textbf{Nullbin (\texttt{backend})}\\Go stdlib only, \texttt{os.Root},\\RAM rooms (no egress)};
+\node[disk, text width=2.1cm, right=9mm of a_api] (a_disk) {\textbf{\texttt{/data} vol.}\\Ciphertext +\\SHA-256 hashes};
+
+\begin{scope}[on background layer]
+  \node[zone, draw=orange!65!black, fill=orange!3, fit=(a_caddy)(a_api)(a_disk),
+        label={[font=\scriptsize\bfseries, text=orange!65!black]above:Option A --- Single Host, Two Distroless Containers (Host Compromise $\Rightarrow$ R1)}] (a_host) {};
+\end{scope}
+
+\draw[arr] (a_cli) -- node[lbl, above=1.5pt]{HTTPS :443} node[lbl, below=1.5pt]{HTML/JS + \texttt{/api/v1/*}} (a_caddy);
+\draw[arr] (a_caddy) -- node[lbl, above=1.5pt]{\texttt{172.30.53.0/24}} node[lbl, below=1.5pt]{\texttt{/api/v1/*} only} (a_api);
+\draw[arr] (a_api) -- (a_disk);
+
+% --- Option B ---
+\node[client, text width=2.8cm, below=15mm of a_cli] (b_cli) {\textbf{Browser Client}\\Build-time pinned\\\texttt{NULLBIN\_API\_ORIGIN}};
+\node[proxy, text width=3.2cm, right=26mm of b_cli, fill=purple!7, draw=purple!55!black] (b_fe) {\textbf{Independent Static Host}\\CDN/Pages (\texttt{web/dist});\\SRI + \texttt{<meta>} CSP};
+\node[proxy, text width=3.1cm, right=18mm of b_fe] (b_caddy) {\textbf{Caddy (\texttt{proxy})}\\HTTPS, API-only\\reverse proxy, no \texttt{/srv}};
+\node[api, text width=2.1cm, right=12mm of b_caddy] (b_api) {\textbf{Nullbin API}\\Exact-origin CORS,\\internal net, \texttt{/data}};
+
+\begin{scope}[on background layer]
+  \node[zone, draw=purple!60!black, fill=purple!2, fit=(b_fe),
+        label={[font=\scriptsize\bfseries, text=purple!60!black]above:Frontend (R1 isolated)}] (b_fez) {};
+  \node[zone, draw=teal!60!black, fill=teal!2, fit=(b_caddy)(b_api),
+        label={[font=\scriptsize\bfseries, text=teal!60!black]above:Option B API Host (No JS Authority)}] (b_apiz) {};
+\end{scope}
+
+\draw[arr] (b_cli) -- node[lbl, above=1.5pt]{Static assets} (b_fe);
+\draw[arr] (b_cli.south) -- ++(0,-4.5mm) -| node[lbl, pos=0.28, fill=white]{HTTPS \texttt{/api/v1/*} (CORS + capability tokens)} (b_caddy.south);
+\draw[arr] (b_caddy) -- node[lbl, above=1.5pt]{internal} (b_api);
+
+% --- nullbin-cli ---
+\node[client, text width=5.6cm, below=14mm of b_cli.south west, anchor=north west, fill=green!7, draw=green!50!black] (c_cli) {\textbf{\texttt{nullbin-cli} (Local Static Go Binary)}\\Cosign/reproducible verify; \texttt{PR\_SET\_DUMPABLE=0};\\local pure-Go crypto (\textbf{R1 Eliminated})};
+\node[api, text width=6.6cm, right=36mm of c_cli] (c_api) {\textbf{Any Nullbin HTTPS API (Option A or B)}\\Fail-closed TLS~1.2+, redirects disabled, prefix equality check;\\server untrusted for plaintext, keys, and client code};
+
+\draw[arr] (c_cli) -- node[lbl, above=1.5pt]{Direct HTTPS \texttt{/api/v1/*}} node[lbl, below=1.5pt]{Optional \texttt{GET /version.json}} (c_api);
+\end{tikzpicture}%
+}
+\caption{Deployment topologies and trust boundaries: Option~A (single host), Option~B (independently hosted frontend), and \code{nullbin-cli}.}
+\label{fig:arch}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Adversary model and residual trust across Nullbin deployment and client topologies.}
+\label{tab:threat}
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}l Y C{3.3cm} C{3.3cm} C{3.3cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Adversary \& Capabilities} & \textbf{Option A (Web)} & \textbf{Option B (Web)} & \textbf{\code{nullbin-cli}} \\
+\midrule
+A1 & Passive network observer (TLS expected in production) & Content protected$^\dagger$ & Content protected$^\dagger$ & Content protected$^\dagger$ \\
+A2 & Anonymous internet client (arbitrary HTTP, DoS, CSRF) & DoS bounded, not prevented$^\ddagger$ & DoS bounded$^\ddagger$ & DoS bounded$^\ddagger$ \\
+A3 & Storage attacker (reads data dir, snapshots, backups) & Content protected; metadata visible$^\P$ & Content protected$^\P$ & Content protected$^\P$ \\
+A4 & Honest-but-curious operator (reads RAM, logs, disk) & Content protected; sees R2 & Content protected; sees R2 & Content protected; sees R2 \\
+A5 & Compromised API host / malicious server operator & \textbf{Trusted for JS (R1)} & \textbf{API isolated from JS} & \textbf{R1 eliminated} \\
+A6 & Link observer (history, chat logs, screenshots) & Mitigated w/ password (R3, R6) & Mitigated w/ password & Mitigated w/ password$^\S$ \\
+A7 & Malicious paste/chat author (XSS, decoders, TTY, path) & Browser hardened (\S\ref{sec:clients}) & Browser hardened (\S\ref{sec:clients}) & CLI/OS hardened (\S\ref{sec:clients}) \\
+A8 & Supply-chain attacker (deps, CI, releases, base images) & Reproducible + Sigstore & Reproducible + Sigstore & Static Go + Cosign OIDC \\
+\bottomrule
+\multicolumn{5}{@{}p{\textwidth}@{}}{\scriptsize $^\dagger$TLS + E2EE in the browser, fail-closed TLS + E2EE in the CLI. This covers content only: a network observer still sees client IPs, traffic sizes, and timing (R2). $^\ddagger$Per-client, per-\code{/48}, and global limits bound what one network can consume (Table~\ref{tab:dos}); an attacker with enough addresses can still exhaust pending slots, room slots, and storage quotas. $^\P$Ciphertext and token hashes only; padded sizes, creation/expiry times, and burn/recipient counts in \code{meta.json} remain readable (R2), and an attacker who can \emph{write} the data directory can alter that unauthenticated metadata (R21). $^\S$\code{--url-stdin} additionally keeps links out of \code{argv} and process listings; it does not protect a link already exposed in chat logs, history, or screenshots.}
+\end{tabularx}
+\end{table*}
+
+\paragraph{Residual Risks and Non-Goals.}
+Nullbin's published threat models list the following risks, which
+cryptography alone cannot remove:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{R1 (Malicious frontend JS):} In browser modes, whoever controls
+        the frontend host, DNS, or publishing credentials can serve targeted
+        malicious JavaScript. Option~B isolates this from API compromise;
+        \code{nullbin-cli} eliminates R1 entirely.
+  \item \textbf{R2 (Metadata):} The API observes padded sizes, creation/expiry
+        times, burn/recipient open counts, chat slot timing, and client IPs
+        (network anonymity is a non-goal; use Tor/\code{HTTPS\_PROXY}).
+  \item \textbf{R11 (Browser memory):} When a page is left, the browser
+        client zeroes the byte arrays it owns (e.g., a verified attachment)
+        and clears the DOM, but other copies of decrypted data, such as frame
+        buffers, the metadata, and libsodium's working memory, are not zeroed
+        and remain until the browser reclaims them. Complete zeroization of
+        browser memory is not guaranteed.
+  \item \textbf{R3/R6 (Link handling \& weak passwords):} Anyone holding the
+        full link (and any password) can read and burn a paste; links leak
+        through chat logs, history, clipboard sync, and screenshots. A
+        password helps only if the link leaks without it, and Argon2id cannot
+        save a weak password once the fragment is known.
+  \item \textbf{R4/R12/R24 (Server-enforced lifecycle):} Expiry, burn limits,
+        and per-recipient revocation rely on an honest API; interrupted burn
+        transfers consume an open; revoking a link cannot recall a copy its
+        holder already downloaded.
+  \item \textbf{R17 (No sender authentication or key commitment):} Pastes are
+        unauthenticated among key holders, and XChaCha20-Poly1305 does not
+        commit to its key~\cite{keycommit}, so a creator could craft a blob that decrypts
+        differently under two passwords (misleading only their own readers).
+  \item \textbf{R25 (Null Chat limits):} Rooms live only in server memory and
+        end on expiry, self-destruct, or restart; the server sees slot timing
+        and record sizes, and can withhold, delay, or reorder any record. A
+        leaked \emph{used} invite plus its join proof permits offline guessing
+        of a room password, and a leaked \emph{unused} invite lets its holder
+        take the slot before the invitee does. A malicious server can show a
+        late joiner an outdated receiving key of another member, so that
+        anyone who later steals that member's old secret can read what the
+        joiner sends (a forward-secrecy gap). Any member can end the room or
+        fill its 1,000-record budget. Equivocation detection is limited:
+        receipts are each member's own word, so a receipt conflict cannot
+        tell a split history from a false receipt and names both parties; a
+        server that also hides receipts from members, a tab closed before it
+        sends any, or a room past 800 records (where standalone receipts stop)
+        can leave a split unseen.
+  \item \textbf{R5/R8/R21 (Endpoint \& storage write compromise):} Local malware,
+        OS swap/snapshots, Go GC retention of immutable strings and of
+        abandoned slice backing arrays (e.g., a password line over 128\,B
+        outgrows its initial buffer before zeroing), and an attacker who can
+        \emph{write} the server's data directory (modifying unauthenticated
+        metadata) are outside the cryptographic boundary.
+\end{itemize}
+
+% ============================================================================
+\section{Paste Protocol, Padm\'e Framing, and Pure-Go Parity}
+\label{sec:paste}
+% ============================================================================
+
+\subsection{Key Hierarchy and Capability Separation}
+Each paste starts with a fresh 256-bit link secret $K_{\text{frag}} \leftarrow
+\{0,1\}^{256}$ carried exclusively in the URL fragment (\code{\#...}), which
+browsers never transmit over HTTP and which \code{main.ts} removes immediately
+via \code{history.replaceState}. An optional password $pw$, stretched with
+Argon2id~\cite{rfc9106}, \emph{augments} rather than replaces
+$K_{\text{frag}}$. Passwords need at least 8 characters (at the pinned
+commits the browser counts UTF-16 code units and the CLI counts code points;
+a later server commit switches the browser to code points), and the built-in
+generator emits 20 unambiguous characters from a 56-character alphabet
+($\approx 116$ bits, by rejection sampling):
+\begin{align}
+  S_{\text{pw}} &= \text{Argon2id}_{\text{v1.3}}\!\bigl(\text{NFC}(pw),\, \text{salt}_{16},\nonumber\\[-2pt]
+                &\qquad\qquad\qquad\quad t{=}3,\, m{=}256\text{ MiB},\, p{=}1\bigr) \label{eq:argon2}\\
+  K_{\text{master}} &= \begin{cases}
+    \text{BLAKE2b-256}_{K_{\text{frag}}}(S_{\text{pw}}) & \text{if password set},\\
+    K_{\text{frag}} & \text{otherwise}.
+  \end{cases} \label{eq:master}
+\end{align}
+Because $K_{\text{frag}}$ keys BLAKE2b in Eq.~\eqref{eq:master}, offline
+password guessing against stolen ciphertext (A3) is impossible without first
+obtaining the link fragment. Five domain-separated 32-byte subkeys are derived
+via libsodium's \code{crypto\_kdf\_derive\_from\_key}$(32, 1, \text{ctx}, K_{\text{master}})$:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \code{nbstream}: XChaCha20-Poly1305 \code{secretstream} encryption key;
+  \item \code{nbcmtenc}: encrypted discussion comment AEAD key;
+  \item \code{nbcmtacc}: 43-char base64url comment access token;
+  \item \code{nbburnac}: burn-read access token (for \code{POST /read});
+  \item \code{nbrcptac}: parent key $K_{\text{rcpt}}$ (never transmitted) for
+        per-recipient tokens.
+\end{itemize}
+For a paste with $k \in [2, 20]$ separate revocable links, each link $i$ carries
+an independent 128-bit secret $r_i$ in its fragment (\code{\#<key>[.b].r<r\_i>})
+and derives its API capability token as
+\begin{equation}
+  T_i = \text{b64u}\!\left(\text{BLAKE2b-256}_{K_{\text{rcpt}}}(r_i)\right).
+\end{equation}
+Thus opening link $i$ requires $K_{\text{frag}}$, any password $pw$, \emph{and}
+$r_i$; a revoked recipient cannot compute another recipient's token even though
+all links share $K_{\text{frag}}$. The server stores only SHA-256 hashes of all
+capability tokens (including server-issued 256-bit upload and delete tokens) and
+compares them in constant time. Delete links carry a mandatory \code{\#d.}
+prefix (\code{/d/<id>\#d.<tok>[.r]}) so a view link edited to \code{/d/} can
+never transmit its decryption key to the server.
+
+\subsection{Wire Format v2 and Padm\'e Size Padding}
+To prevent length-oracle leakage of short secrets and hide whether a paste
+contains text or an attachment, v2 blobs pack metadata, optional file bytes, and
+canonical zero padding into a single \code{secretstream} plaintext stream,
+encrypted with libsodium's XChaCha20-Poly1305 construction (the
+extended-nonce variant of RFC~8439's ChaCha20-Poly1305~\cite{rfc8439},
+described in an expired IRTF Internet-Draft~\cite{xchacha} rather than an
+RFC):
+\begin{multline}
+  \text{Stream} = \text{u32BE}(|\text{meta}|) \mathbin{\|} \text{metaJSON} \\[-2pt]
+  \mathbin{\|} \text{fileBytes} \mathbin{\|} 0^{P(n, m) - n},
+\end{multline}
+where $n = 4 + |\text{meta}| + |\text{file}|$ and $P(n, m)$ applies a minimum
+floor $m$ ($m = 16\,\text{KiB}$ for pastes, $4\,\text{KiB}$ for comments)
+followed by Padm\'e rounding (Nikitin et al.~\cite{padme}):
+\begin{equation}
+  P(n, m) = \begin{cases}
+    m & \text{if } n \le m,\\
+    \left\lceil \dfrac{n}{2^{e - s}} \right\rceil 2^{e - s} & \text{otherwise},
+  \end{cases}
+  \label{eq:padme}
+\end{equation}
+with $e = \lfloor \log_2 n \rfloor$ and $s = \lfloor \log_2 e \rfloor + 1$.
+Every non-final frame carries exactly $C = 64\,\text{KiB}$ of plaintext
+(\code{TAG\_MESSAGE}), and the final frame carries $1 \dots 64\,\text{KiB}$
+(\code{TAG\_FINAL}). With 46 header bytes (22-byte public prefix authenticated
+as Frame~1 AAD + 24-byte \code{secretstream} header) and 21 bytes per frame
+(4-byte big-endian length + 1-byte tag + 16-byte Poly1305 MAC), the exact
+ciphertext size depends solely on $P(n, m)$:
+\begin{equation}
+  B(n) = 46 + P(n, 2^{14}) + 21 \cdot \left\lceil \frac{P(n, 2^{14})}{65{,}536} \right\rceil.
+  \label{eq:blobsize}
+\end{equation}
+Counting distinct outputs of Eq.~\eqref{eq:padme} up to $100\,\text{MiB}$
+yields $1 + 2\cdot 2^4 + 10\cdot 2^5 + 18 = \mathbf{371}$ padded stream sizes
+($\log_2 371 \approx 8.54$\,bits), of which $\mathbf{370}$ fit within the
+default $100\,\text{MiB}$ wire limit (max $98\,\text{MiB}$ stream; $8.53$\,bits);
+within the $2\,\text{GiB}$ hard wire ceiling, $1 + 2\cdot 2^4 + 15\cdot 2^5 - 1
+= \mathbf{512}$ valid blob sizes exist (exact $9.00$\,bits; 513 padded stream
+sizes through $2\,\text{GiB}$). Readers strictly verify canonical Padm\'e
+length, all-zero padding bytes, frame fullness, \code{TAG\_FINAL}, and absence
+of trailing bytes. Table~\ref{tab:wire} summarizes all wire formats across
+Nullbin.
+
+\begin{table*}[t]
+\centering
+\caption{Canonical wire formats and URL fragment grammars across Paste, Comments, and Null Chat.}
+\label{tab:wire}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l l Y r@{}}
+\toprule
+\textbf{Artifact} & \textbf{Ver.} & \textbf{Binary Layout / Fragment Grammar} & \textbf{Min.\ Size} \\
+\midrule
+Paste Blob & v2 & \code{"NBN1"}(4) $\|$ \code{0x02}(1) $\|$ \code{flags}(1) $\|$ \code{salt}(16) $\|$ \code{ss\_hdr}(24) $\|$ frames[\code{len}(4) $\|$ \code{ct}] (AAD$_1$=bytes 0..21) & 16,451\,B \\
+Comment & v2 & \code{0x02}(1) $\|$ \code{nonce}(24) $\|$ \code{AEAD}(\code{len}(4) $\|$ \code{JSON} $\|$ \code{zeros}, min 4\,KiB; AAD=\code{"nullbin comment v2 <id>"}) & 4,137\,B \\
+Chat Control & v1 & \code{0x01}(1) $\|$ \code{nonce}(24) $\|$ \code{AEAD}(\code{len}(4) $\|$ \code{JSON} $\|$ \code{sig}(64) $\|$ \code{zeros}, min 1\,KiB; key=$CK_{\text{ctl}}$) & 1,065\,B \\
+Chat Message & v3 & \code{0x03}(1) $\|$ \code{gen}(4) $\|$ \code{idx}(4) $\|$ \code{nonce}(24) $\|$ \code{AEAD}(\code{len}(4) $\|$ \code{JSON} $\|$ \code{sig}(64) $\|$ \code{zeros}, min 2\,KiB) $\|$ \code{outer\_sig}(64) & 2,161\,B \\
+Boxed Name & v1 & \code{b64u}(\code{nonce}(24) $\|$ \code{AEAD}(\code{pad160}(\text{name}), key=$RO$, AAD=\code{"nullbin room name v1 <r> <k> <s>"})) & 200\,B (267\,ch) \\
+\midrule
+View Link & --- & \code{/p/<id32>\#<key43>[.b][.r<secret22>]} & --- \\
+Delete Link & --- & \code{/d/<id32>\#d.<delToken43>[.r]} & --- \\
+Chat Invite & --- & \code{/r/<id32>\#<rk43>.i<invTok43>.c<pk0\_43>.s<invSec43>.n<1..19>[.p]} & --- \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Pure-Go Libsodium Parity and Deterministic Stored ZIP}
+To avoid CGO, which keeps static cross-compilation reproducible
+(\code{CGO\_ENABLED=0 -trimpath -buildid=}) and keeps C memory-safety issues out
+of the binary, \code{nullbin-cli} implements three narrow cryptographic components
+in pure Go alongside \code{golang.org/x/crypto}:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Parameter-block BLAKE2b-256} (\code{crypto/\allowbreak blake2b.go}):
+        Exposes RFC~7693's~\cite{rfc7693} 16-byte salt and 16-byte
+        personalization block absent from \code{x/crypto/\allowbreak blake2b}, matching
+        \code{crypto\_kdf\_derive\_from\_key}.
+  \item \textbf{Constant-time 64-bit Poly1305} (\code{crypto/\allowbreak poly1305.go}):
+        Branchless limb reduction modulo $2^{130}-5$ verified against
+        RFC~8439~\cite{rfc8439} \S2.5.2.
+  \item \textbf{Libsodium \code{secretstream}} (\code{crypto/\allowbreak secretstream.go}):
+        Implements~\cite{libsodium} HChaCha20 initialization, INONCE
+        XOR-chaining, automatic 32-bit counter-wrap rekeying, MAC-before-decrypt
+        verification, and libsodium's non-standard per-frame Poly1305 padding
+        length \code{(0x10 - 64 + mlen) \& 0xf == mlen \& 0xf}.
+\end{enumerate}
+Multi-file pastes (2--100 files) are packed in-browser (\code{web/src/zip.ts})
+and in the CLI (\code{format/zip.go}) into an uncompressed (method~0, \emph{Store})
+deterministic ZIP archive (DOS date \code{1980-01-01}, mode \code{0644}, zero
+extra fields, NFC case-insensitive deduplication, Windows device-name prefixing)
+so exact blob sizes are known prior to encryption. All KDF outputs, v1/v2 blobs,
+Padm\'e edge sizes, link fragments, and multi-file ZIP archives are generated
+by the browser implementation in \code{nullbin-server} and checked byte-for-byte
+by the CLI test suite against \code{testdata/vectors/nullbin\_vectors.json}.
+
+% ============================================================================
+\section{Null Chat v3 Protocol and Formal Models}
+\label{sec:chat}
+% ============================================================================
+
+\subsection{Bounded Room Model and Key Separation}
+Null Chat provides ephemeral, memory-only group messaging for $N \in [2, 20]$
+participants, capped at 20 lifetime slots (slot~0 is the creator; slots are
+never reused) and 1,000 total records (4\,MiB max). Choosing a bounded custom
+protocol over full MLS (RFC~9420) trades multi-thousand-user TreeKEM scalability
+for a small, auditable state machine amenable to symbolic verification.
+
+Control records (v1) are encrypted under $CK_{\text{ctl}} = \text{KDF}(RK,
+\code{"nbroomen"})$, where $RK$ travels in invite links. To ensure an invite
+holder learns no human names, labels, or room title, those fields are
+double-encrypted (zero-padded to 160\,B) under a separate \emph{roster key}
+$RO$, sealed to each admitted member's X25519~\cite{rfc7748} key inside the
+creator's Ed25519-signed~\cite{rfc8032}
+\code{admit}. Before admission, a joiner seals their name to the creator's
+public \emph{name key} $NK$ bound to $(\text{room}, j, pk_j, b_j)$, where $b_j$
+is the joiner's initial X25519 key.
+
+Admission enforces client-side invariants even against a Byzantine server:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Invite \& Password Proofs:} A joiner proves possession of the
+        32-byte per-invite secret $IS_j$ (never sent to the server) via
+        \begin{equation}
+          \text{proof}_j = \begin{cases}
+            \text{H}_{32}(\text{``v1''}\langle r,j,pk_j,b_j\rangle,IS_j), & \text{no } pw,\\
+            \text{H}_{32}(\text{``v2''}\langle r,j,pk_j,b_j\rangle,IS_j{\|}PK), & pw\text{ set},
+          \end{cases}
+          \label{eq:joinproof}
+        \end{equation}
+        where $PK = \text{Argon2id}\bigl(\text{NFC}(pw),\, \text{H}_{16}(\text{``salt''}\|r)\bigr)$
+        (with full domain prefixes \code{"...v1 "}, \code{"...v2 "}, and \code{"...salt v1 "}).
+        In password-protected rooms, a failed proof closes the slot immediately (one guess per invite).
+  \item \textbf{Byzantine Server Defenses:} Every client independently enforces
+        the creator's signed member cap \code{max}; the creator rejects joins
+        first seen $>10$\,min past signed invite expiry \code{exp}; two distinct
+        valid joins for the same slot trigger immediate slot closure
+        (\code{contested}); pending tokens can post only one immutable join
+        announcement and cannot self-destruct the room; low-order X25519 keys
+        are rejected via \code{boxKeyOk}.
+\end{itemize}
+
+\subsection{Forward Secrecy, Dual Signatures, and Equivocation Detection}
+Each member maintains a Signal-style~\cite{signaldocs} sender key chain $(g, i, CK)$ advancing per
+message via $MK = \text{KDF}(CK, \code{"nbrmmsgk"})$ and $CK' = \text{KDF}(CK,
+\code{"nbrmnext"})$, immediately zeroing used keys. Chains restart from fresh
+randomness on member removal and every 50 messages (\code{ROTATE\_AFTER}).
+Deliveries (\code{keys}) seal $CK$ to each member's current numbered X25519
+receiving key $B_{t,n}$ bound to $(\text{room}, s, g, i, t)$ together with a
+16-byte commitment $\text{H}_{16}(\code{"...commit v1 "}\langle r,s,g,i\rangle, CK)$.
+Receiving keys rotate via signed \code{box} records at most every 3\,min after
+opening a delivery, deleting retired secrets after a 2\,min grace period.
+
+Version~3 message records carry two Ed25519 signatures (inner and outer) and
+support three integrity mechanisms:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Outer Signature (\code{outer\_sig}):} Verified before decryption,
+        enabling (a)~\emph{cloned-session detection} (\code{cloned}) when a tab
+        sees a record signed with its own key whose signature hash it never
+        recorded before posting (despite having deleted its own message key),
+        and (b)~monotonic \code{(gen, index)} enforcement over unreadable chains.
+  \item \textbf{Hash-Chained \code{prev} Commitments:} Every chat record
+        commits to \code{prev = \{gen, index, h\}} with
+        $h = \text{b64u}(\text{H}_{16}(\text{JSON}(\text{prev\_rec})))$ (or
+        \code{null} for a sender's first record). A sender who forks
+        two members at $(g, i)$ and later writes to both contradicts one branch
+        under their own signature, raising a non-repudiable \code{split} alarm
+        naming only the sender.
+  \item \textbf{Standalone 20-Slot \code{seen} Receipts:} Every \code{msg} (and
+        idle \code{seen} record emitted after 2\,min idle, $\le 1/10$\,min, off
+        past 800 records, padded to the same 2\,KiB floor) embeds causal receipts
+        for all 20 slots, opaque to the server. Receipt conflicts raise
+        \code{forkNotes} naming both claimer and author, since a split
+        history and a false receipt look the same; a server that withholds
+        receipts can delay or prevent this warning (R25).
+\end{enumerate}
+
+\paragraph{Paste-Bridge Encrypted Attachments (\code{room-\allowbreak files.ts}).}
+Optional chat files are uploaded as standard v2 pastes on disk whose expiry is
+constrained to end $\ge 60$\,s before the chat (re-verified immediately before
+\code{finalize}). The paste ID, 256-bit key, sanitized name, and exact size
+travel inside the signed chat message; recipients fetch only on click and
+cross-check authenticated paste metadata against the signed card.
+
+\subsection{ProVerif Models and Adversarial Fuzzing}
+Null Chat's core is modeled in ProVerif~2.05~\cite{proverif} across four scenarios where the
+attacker controls the server and always holds $RK$: \code{outsider.pv},
+\code{member.pv} (attacker is admitted in slot~3), \code{password.pv} (attacker
+holds Alice's leaked invite link without $pw$), and \code{split.pv} (v3
+\code{prev}-hash fork detection). Every scenario includes positive reachability
+sanity queries (which must return \code{false} with an honest trace) and was
+validated against negative mutations (removing individual signature, binding, or
+proof checks causes ProVerif to exhibit attacks). Table~\ref{tab:proverif}
+summarizes all verified properties; its goal labels G1--G6 are the Null Chat
+goals of \code{ROOM\_PROTOCOL.md} (message secrecy, sender authenticity,
+admission integrity, forward secrecy, fork detection, roster secrecy) and are
+distinct from the Paste threat model's goals G1--G9 (e.g., G9 in
+\S\ref{sec:ops}). The models abstract the implementation: primitives are
+ideal (Argon2id included); each chain goes to two members and carries one
+message (chain stepping is modeled only for forward secrecy); the creator
+does not send; and member limits, invite lifetimes, removal, receiving-key
+numbering, padding, and the UI warnings are left to unit tests and the
+fuzzer. \code{split.pv} bounds an honest history to three records for
+termination. Its substantive results concern the stateful reader: no reader
+warns about an honest sender, what a reader accepts as that sender's is what
+the sender made, and all readers see one history at each place. Its detection
+query is much weaker: it is checked on a separate two-record reader process
+that emits the warning itself whenever the hashes differ, so it holds largely
+by construction and only confirms the local \code{prev}-hash comparison.
+ProVerif does not establish that the stateful reader, or receipts across
+readers, detect every split; checking detection against the stateful reader
+does not terminate, so multi-reader equivocation detection rests on the unit
+tests and the fuzzer. The results are therefore guarantees about the models, not
+proofs about the TypeScript code. Beyond the symbolic models, a seeded adversarial
+fuzzer (\code{room-fuzz.test.ts}) simulates a malicious insider controlling the
+server injecting 20 forgery/tampering classes across honest rooms, asserting
+zero unauthorized admissions, zero message forgery, and monotonic chains. It
+also asserts that no honest member is accused of handing out different keys,
+of sealing to a stale key, or of false receipts. It does not exclude two
+weaker warnings: the server, by reordering records, can raise an ``out of
+order'' warning about any member (the warning says the server may be the
+cause), and a receipt conflict names both the member whose receipts disagree
+and the sender at that place, one of whom may be honest.
+
+\begin{table*}[t]
+\centering
+\caption{ProVerif 2.05 verification results across all four Null Chat models (\code{proverif/}).}
+\label{tab:proverif}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}l Y C{1.6cm} C{1.6cm} C{1.6cm} C{1.6cm}@{}}
+\toprule
+\textbf{Goal} & \textbf{Verified Property} & \textbf{\code{outsider}} & \textbf{\code{member}} & \textbf{\code{password}} & \textbf{\code{split}} \\
+\midrule
+G1/G4 & Message secrecy, incl.\ forward secrecy after \code{phase 1} device theft (one query: \code{attacker(secretMsg)}) & Holds & Holds$^\dagger$ & Holds & --- \\
+G2 & Sender authenticity (\code{Received ==> Sent}) & Holds & Holds & Holds & --- \\
+G3 & Admission integrity (\code{Admitted ==> Joining}) & Holds & Holds & Holds & --- \\
+G3 & Tab key binding (\code{AcceptMember ==> Joining}) & Implied (not queried) & Holds & Holds & --- \\
+G6 & Roster key secrecy (all names/labels hidden) & Holds & N/A$^\ddagger$ & Holds & --- \\
+PW & Password secrecy (\code{attacker(pw)}) & --- & --- & Holds & --- \\
+PW & Offline resistance (\code{weaksecret pw}) & --- & --- & \textbf{False}$^\ast$ & --- \\
+G5 & No framing of honest sender (\code{Split(rd, sA)}) & --- & --- & --- & Holds \\
+G5 & Transcript authenticity \& one history (\code{Took/Prev}) & --- & --- & --- & Holds \\
+G5 & Local \code{prev}-hash check on a two-record reader (\code{Followed ==> Split}; holds by construction$^\S$) & --- & --- & --- & Holds \\
+--- & Sanity reachability (honest run \& malicious catch trace) & Verified & Verified & Verified & Verified \\
+\bottomrule
+\multicolumn{6}{@{}p{\textwidth}@{}}{\scriptsize $^\dagger$Model excludes attacker slot~3 from \code{secretMsg}'s chain (in production every active member receives all chains). $^\ddagger$Attacker is an admitted member. $^\ast$Expected per R25: a leaked used link + join proof permits offline Argon2id guessing. $^\S$The reader process in this query emits \code{Split} whenever the hashes differ, so the query confirms only that local comparison; detection by the stateful reader and by receipts is tested, not proved.}
+\end{tabularx}
+\end{table*}
+
+% ============================================================================
+\section{Minimal-TCB Backend Engineering}
+\label{sec:backend}
+% ============================================================================
+\code{nullbin-server} performs no content cryptography and parses no
+plaintext, attachment, or chat semantics. It uses only the Go standard
+library (Go~1.25+) and keeps no database, accounts, or access logs. Its
+runtime footprint divides into durable ciphertext storage (\code{internal/storage},
+2,167~LOC), HTTP and DoS isolation (\code{internal/server}, 2,467~LOC), and a
+single-file memory-only relay for opaque Null Chat records
+(\code{internal/rooms/rooms.go}, 776~LOC, against 5,816~LOC of Null Chat
+cryptography, state verification, and UI in the browser).
+
+\subsection{\code{os.Root} Storage, Burn Atomicity, and Quota Accounting}
+Every filesystem operation runs through an \code{os.Root}~\cite{goosroot} handle opened on the
+validated data directory (\code{dedicatedDir} rejects symlinks and non-empty
+foreign directories). Paste IDs are 128-bit lowercase hex strings checked before
+touching disk.
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Dual Burn Durability:} Single-open burn pastes perform an atomic
+        \code{os.Root.Rename} from \code{pastes/<id>} to
+        \code{claimed/<id>-<rand>} followed by \code{fsync} on both directories
+        \emph{before} streaming byte~0. Multi-open and per-recipient pastes
+        acquire a per-paste lock (\code{idLock}, reference-counted and
+        deleted when idle), reload \code{meta.json}, increment \code{reads\_used},
+        and durably commit via temp-file $\to$ \code{fsync} $\to$ \code{rename}
+        $\to$ \code{syncDir} before returning the reader.
+  \item \textbf{Streaming \& Unlinked-Reader Quotas:} Creating an upload charges
+        only 32\,KiB \code{entryOverhead}; \code{AppendChunk} resizes the
+        allocation in 1\,MiB segments as bytes actually arrive (rolling back on
+        error). Deleted pastes with active downloads keep their quota charged
+        until \code{allocation.readers == 0}. Unreadable startup directories
+        fail closed by charging \code{MaxBytes} while leaving operator recovery
+        (\code{nullbin delete}) functional.
+  \item \textbf{Rollback Safety \& Trapped-Dir Resilience:} Unknown JSON fields
+        yield \code{ErrNewerFormat} (kept unserved until expiry rather than
+        deleted as corrupt). \code{openRegular} rejects symlinks and blocking
+        FIFOs via \code{Lstat} + \code{IsRegular()} before opening (a
+        check-then-open that assumes no concurrent writer to the data
+        directory, consistent with R21), and \code{stats.go} caps
+        additions at \code{math.MaxInt64}.
+\end{itemize}
+
+\subsection{IPv6 \code{/48}-Aware DoS Controls, Fair Bandwidth, and Privacy Logging}
+Because free IPv6 tunnel brokers grant attackers entire \code{/48} prefixes
+(65,536 \code{/64}s), Nullbin couples per-client limits (IPv4 \code{/32} or IPv6
+\code{/64}) with $4\times$ \code{/48} site caps across rate limiters, upload
+pools, pending trackers, and rooms, and $2\times$ caps on download and chat
+long-poll slot pools (Table~\ref{tab:dos}). Client buckets are checked first and refunded
+if the \code{/48} denies, preventing one noisy \code{/64} from starving its
+neighbors. Limiter tables cap at 100,000 entries and \emph{fail closed}, keying
+buckets by an ephemeral per-process HMAC-SHA256 of the IP prefix (never raw IPs).
+
+\paragraph{Fair-Share Bandwidth and Decoupled Concurrency Gates.}
+Global download bandwidth (16\,MiB/s) is scheduled by \code{fairBudget} in
+250\,ms windows, granting an equal share to every active or waiting network
+(counting an IPv6 \code{/48} as one network) so bulk downloads cannot stall chat
+polling or small pastes. \code{bandwidthWriter} wraps \code{minRateWriter} so
+slow-client cutoffs (32\,KiB/s after 2\,min grace) count only time blocked on
+the client socket, never server-side throttling waits. Room API requests
+partition rate-limit budgets by verified credential (\code{owner} and
+\code{member}/\code{pending} vs.\ \code{roomStrangers}, plus a dedicated
+\code{roomJoins} limiter for \code{POST /join}) using constant-time decoy-room
+lookups, preventing shared-NAT attackers from blocking owner removals. Five
+isolated concurrency gates prevent starvation and thread exhaustion (Table~\ref{tab:dos}).
+
+\begin{table*}[t]
+\centering
+\caption{Server concurrency gates, quotas, and concrete resource-exhaustion costs (default limits).}
+\label{tab:dos}
+\footnotesize
+\renewcommand{\arraystretch}{1.3}
+\begin{tabularx}{\textwidth}{@{}L{3.6cm} r r r Y@{}}
+\toprule
+\textbf{Resource Pool} & \textbf{Global} & \textbf{Per /32 or /64} & \textbf{Per IPv6 /48} & \textbf{Exhaustion Floor / Degenerate Behavior} \\
+\midrule
+Unfinished uploads (\code{pending}) & 1,024 & 8 & 32 & 128 IPv4s (or 32 \code{/48}s), refreshing every 2\,min (\code{PendingIdle}) \\
+Active chunk uploads (\code{chunkSlots}) & 512 & 4 & 16 & 128 IPv4s (or 32 \code{/48}s); cut off at 5\,s if $<16$\,KiB/s \\
+Active downloads (\code{downloadSlots}) & 512 & 16 & 32 & 32 IPv4s (or 16 \code{/48}s); 2\,min grace, then $\ge 32$\,KiB/s \\
+Chat long-poll waiters (\code{roomWaitSlots}) & 512 & 16 & 32 & Degrades to immediate non-blocking read; never starves downloads \\
+Disk write / chunk commit gates & 64 / 16 & --- & --- & Acquired \emph{after} full body read; slow senders hold 0 \code{fsync} slots \\
+Paste count / storage budget & $10^5$ / 10\,GiB & 20\,req/m & 80\,req/m & $\ge 83.3$ IPv4-hrs to hit $10^5$ pastes (triggers first); $\sim 273$ net-hrs for 10\,GiB at 32\,KiB min \\
+Null Chat rooms / RAM & 1,000 / 128\,MiB & 10 / 4\,MiB & 40 / 16\,MiB & 100 IPv4s (25 \code{/48}s) for rooms; 32 IPv4s (8 \code{/48}s) for RAM \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begingroup\RaggedRight
+\paragraph{Zero-Identifier Logging.}
+No access logs exist. \code{NewErrorLog} scrubs IPv4/IPv6 tokens from
+\code{net/http}'s internal logger; \code{describeError} unwraps
+\code{*fs.PathError}/\code{*os.LinkError} to log only operation and errno
+(stripping paths containing paste IDs); panic recovery logs the panic type
+(\code{\%T}) and a goroutine stack trace, but never the panic value or request
+data; and Caddy's JSON log filter strips \code{request} and
+\code{resp\_headers}.\par
+\endgroup
+
+% ============================================================================
+\section{Hostile-Content Hardening in Browser and Terminal}
+\label{sec:clients}
+% ============================================================================
+Once decrypted, a paste or chat message is still attacker-controlled input
+(A7). Nullbin applies the same categories of defense in the browser and in the
+terminal; Table~\ref{tab:matrix} compares them side by side.
+
+\begin{table*}[t]
+\centering
+\caption{Defenses against hostile content and local leaks in the browser client (\code{nullbin-server/web}) and \code{nullbin-cli}.}
+\label{tab:matrix}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.1cm} Y Y@{}}
+\toprule
+\textbf{Threat} & \textbf{Browser client} & \textbf{\code{nullbin-cli}} \\
+\midrule
+Code and escape injection &
+  Content is inserted only as \code{textContent}. Trusted Types~\cite{trustedtypes} are required with no policies allowed (in the CSP header and a \code{<meta>} copy). No frameworks or workers. &
+  \code{SanitizeForTTY} strips terminal control sequences (CSI, OSC, DCS, APC, PM, SOS) and escapes control characters and lone \code{\textbackslash r} on TTYs; \code{--raw} prints bytes unchanged. \\
+\addlinespace
+Hidden and bidi characters (Trojan Source) &
+  \code{hasHiddenChars} flags bidi controls, private-use and blank characters, and long joiner runs. Chat rejects hidden characters and shows safety codes; shortened filenames keep their extension visible. &
+  Applies the same rules as the browser: escapes hidden characters visibly on TTYs and warns on \code{stderr} (\code{hidden\_chars\_detected} in \code{--json}). \\
+\addlinespace
+Decoders and disk writes &
+  Images are parsed before decoding: PNG, JPEG, GIF, and WebP only (no SVG or PDF), $\le 25$\,MiB, $\le 50$\,MP, $\le 1{,}000$ frames. Executables ($\le 64$\,MiB) skip \code{showSaveFilePicker} so the OS quarantine mark is kept. &
+  Writes to a private (\code{0600}) temp file and keeps it only after the whole blob verifies. On POSIX it then links it into place without overwriting; on Windows it re-checks the destination and renames (not atomic). Filenames and device names are sanitized. \\
+\addlinespace
+Local secret hygiene &
+  The key is removed from the URL on load. Burn views zero the buffers the app owns and clear the page on exit (other copies remain until garbage collection; R11). Translation and spellcheck are disabled on secret fields. &
+  Restrictive \code{umask}, no core dumps, \code{PR\_SET\_DUMPABLE=0} on Linux. Passwords and links never go in \code{argv} (\code{--password-fd}, \code{--url-stdin}); buffers are zeroed; \code{config.json} is \code{0600}. \\
+\addlinespace
+Transport and API trust &
+  The API origin is fixed at build time; redirects are refused; JSON responses are size-limited (128\,KiB / 9\,MiB); only known error strings are shown. &
+  No default server; HTTPS required (plain HTTP only for loopback), TLS~1.2+; redirects disabled; the \code{/prefix} and \code{/read} responses are cross-checked; only known errors and versions are shown. \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+% ============================================================================
+\section{Reproducible Builds and Self-Verifying Deployment}
+\label{sec:ops}
+% ============================================================================
+Because browser cryptography relies on verifying that a live server delivers
+the exact published artifacts (adversary A8; Paste threat-model goal G9,
+\emph{verifiability}: anyone can rebuild a release and check that a running
+instance serves it), build reproducibility and host update verification are
+part of Nullbin's security design, not just its release process.
+
+\begingroup\RaggedRight
+\paragraph{Digest-Pinned Distroless Containers and Resource Isolation.}
+Nullbin's multi-stage \code{Dockerfile} pins every base image by SHA-256 digest
+(\code{node:\allowbreak 26.13.1-alpine}, \code{golang:\allowbreak 1.27.4-alpine},
+\code{caddy:\allowbreak 2.11.9-alpine}, and \code{gcr.io/\allowbreak distroless/\allowbreak static-debian13:nonroot})
+and compiles Go binaries with \code{CGO\_ENABLED=0}, \code{GOTOOLCHAIN=local},
+\code{GOFLAGS=-mod=readonly}, \code{-trimpath}, \code{-buildvcs=false}, and
+\code{-ldflags="-s -w -buildid="}. Three distroless non-root (\code{65532:65532})
+targets separate runtime privileges: \code{proxy} (shell-less static Caddy for
+Option~B), \code{frontend} (Caddy plus content-hashed static files and
+generated \code{headers.caddy} for Option~A), and \code{backend} (an API-only
+binary built with \code{-tags=api} that omits all Node/frontend assets). In
+Docker Compose (\code{deploy/\allowbreak compose.yaml} and \code{compose.api.yaml}), the
+\code{backend} container runs on an internal-only Docker bridge
+(\code{172.30.53.0/24}, zero internet egress), with a read-only root
+filesystem, \code{cap\_drop: [ALL]}, \code{no-new-privileges:true},
+\code{pids\_limit: 4096}, \code{mem\_limit}/\code{memswap\_limit: 512m},
+\code{GOMEMLIMIT=384MiB}, and \code{ulimits.core=0} so memory-only Null Chats
+never spill to core dumps. Caddy binds ports~80/443 without root capabilities
+via \code{net.ipv4.\allowbreak ip\_unprivileged\_port\_start=80}, strips
+\code{Set-Cookie}/\code{Service-Worker-Allowed}, injects a sandboxed CSP on
+\code{/api/v1/*} responses, and overwrites \code{X-Forwarded-For} with the
+client address; the backend honors that header only from Caddy's pinned
+internal IP (\code{NULLBIN\_TRUSTED\_PROXIES=172.30.53.10}). In Option~B the
+Go API itself enforces exact-origin CORS against the configured frontend
+origin.
+
+\paragraph{Minimal Frontend Dependencies and Embedded Provenance.}
+The browser client has exactly two pinned runtime npm dependencies,
+\code{libsodium-wrappers-sumo 0.8.4} and CSS-only \code{bootstrap 5.3.9},
+installed with \code{npm ci --ignore-scripts --no-audit --no-fund} and bundled
+deterministically by \code{web/build.mjs} (\code{esbuild 0.28.2}) with static
+guard rails rejecting \code{innerHTML}, \code{eval}, inline scripts/styles, and
+non-\code{data:} CSS URLs. Every build injects SHA-256 Subresource Integrity
+(SRI) hashes into \code{index.html}, emits a duplicate \code{<meta>} CSP tag,
+and writes a provenance manifest (\code{internal/assets/dist/build.json})
+recording the SHA-256 digest of every source file, lockfile, font, and output
+bundle. In combined binaries (\code{!api}), \code{sources.go} embeds those exact
+frontend inputs via \code{//go:embed}, and \code{assets.VerifySources} hashes
+every embedded input against \code{build.json} at startup and refuses to start
+if a plain \code{go build} with \code{-buildvcs=false} has paired stale bundles
+with modified sources.
+
+\paragraph{Self-Verifying Host Updates and Sandboxed Notices.}
+Host lifecycle operations run through \code{deploy/nullbin} under \code{sudo},
+dropping privileges to the checkout owner (\code{as\_owner}) for every Git and
+workspace file operation so planted symlinks cannot redirect root writes.
+Before Docker Compose ever parses \code{.env} or \code{.env.api},
+\code{check\_config} validates every line strictly against an allowlist of
+single-line \code{NAME=value} pairs (rejecting control characters, quotes,
+duplicates, and malformed domains/origins that could inject Caddy directives).
+To prevent tag-substitution or self-vouching attacks, \code{install} and
+\code{update} require a clean checkout, confirm ancestry on
+\code{origin/main} and HTTP~200 release publication via GitHub's API, and
+verify post-cutover tags ($\ge$\,\code{v0.5.5}) using a root-owned,
+SHA-256-pinned \code{gitsign 0.18.0} binary installed under
+\code{/usr/local/lib/nullbin} against exact GitHub Actions OIDC claims
+(\code{certificate-identity} pinned to \code{.github/workflows/release.yml@refs/heads/main},
+issuer \code{token.actions.githubusercontent.com}, repository, ref, and
+\code{workflow\_dispatch} trigger). Upgrades snapshot the config and
+\code{HEAD}, start the new release with \code{--wait --wait-timeout 600}
+against the self-contained \code{/nullbin healthcheck}, and roll back
+automatically on failure (tearing down the failed release, then restoring and
+restarting the previous commit and configuration). Hourly update notifications run completely outside the
+API container via a hardened systemd oneshot
+(\code{nullbin-update-check.service}: dedicated unprivileged user,
+\code{ProtectSystem=strict}, \code{ProtectHome=yes}, empty
+\code{CapabilityBoundingSet}, \code{MemoryMax=64M}, \code{TasksMax=16},
+64\,KiB HTTPS response cap), caching only a regex-validated semver string that
+\code{update-notice} displays at SSH login under a 1\,s \code{timeout} and
+64\,B regular-file check.
+
+\paragraph{Keyless Sigstore~\cite{sigstore} CLI Releases.}
+\code{nullbin-cli} ships zero auto-update or phone-home code. Its
+\code{release.yml} workflow cross-compiles all six \code{linux}/\code{darwin}/\code{windows}
+\code{amd64}/\code{arm64} binaries twice from clean \code{git archive} trees,
+asserts byte-for-byte \code{SHA256SUMS} equality via \code{diff} (a determinism
+check on one runner; independent rebuilds by third parties remain the real
+reproducibility test~\cite{reprobuilds}), signs the
+release tag with \code{gitsign v0.18.0}, and attaches a keyless Sigstore
+\code{cosign v2.5.0} bundle (\code{SHA256SUMS.sigstore.json}) bound to the
+same \code{release.yml@refs/heads/main} OIDC identity.\par
+\endgroup
+
+% ============================================================================
+\section{Hardening Through AI-Agent Adversarial Review}
+\label{sec:audit}
+% ============================================================================
+Many of Nullbin's mechanisms were added after adversarial review by a swarm
+of AI agents that searched the code and interacted with a running Nullbin instance for
+vulnerabilities. GLM~5.3 and DeepSeek~V4.1 Flash~1017 did most of this
+review, finding and exploiting the vulnerabilities. Gemini~4 Neon and Claude
+Opus~5.5 (\S\ref{sec:intro}) took a more minor part in the review, but implemented the fixes for the discovered vulnerabilities. Each confirmed weakness was fixed and is covered by a regression test.
+Table~\ref{tab:audit} lists
+representative weaknesses and the design change each one led to.
+
+\begin{table*}[t]
+\centering
+\caption{Representative weaknesses found by AI-agent adversarial review, and the fix for each.}
+\label{tab:audit}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.55cm} Y Y@{}}
+\toprule
+\textbf{Area} & \textbf{Weakness} & \textbf{Fix} \\
+\midrule
+Null Chat & A malicious member (with the server) could show different members different messages at the same $(g, i)$. No warning fired until receipts crossed, and it then named the victim, not the equivocator (or never fired if the victim stayed silent). & Message records v3: each record commits to its sender's previous one (\code{prev} hash), and standalone padded \code{seen} receipts are sent after 2\,min idle ($\le 1$ per 10\,min). \\
+\addlinespace
+Server & A global download token bucket let bulk downloads (or one IPv6 \code{/48}) starve small pastes and chat reads. & \code{fairBudget}: equal bandwidth shares per network in 250\,ms windows, counting a \code{/48} as one network. \\
+\addlinespace
+Server & Bogus room requests from a shared NAT used up the owner's rate limit, blocking member removals. & \code{roomLimited}: separate rate-limit buckets per verified credential (owner, member/pending, strangers), plus a \code{roomJoins} bucket. \\
+\addlinespace
+Server & One global burn lock serialized unrelated pastes, and slow uploads could hold disk-write \code{fsync} threads. & Per-paste \code{idLock}; separate \code{diskWrites} (64) and \code{chunkCommits} (16) gates, taken only after the body is read. \\
+\addlinespace
+Browser & Leaving a burn warning kept keys in the back/forward cache; cloning a burn paste left its \code{pagehide} wiper attached. & Clear burn keys on \code{pagehide} at the warning; detach view listeners when switching to a cloned draft. \\
+\addlinespace
+Browser & \code{showSaveFilePicker} writes straight to disk, which can skip Windows MOTW / macOS quarantine marks. & Executables, scripts, and macro files ($\le 64$\,MiB) are saved through a normal \code{<a download>}, which keeps the marks. \\
+\addlinespace
+Build & A plain \code{go build -buildvcs=false} could embed stale frontend assets without warning. & \code{sources.go} embeds the frontend inputs; \code{assets.VerifySources} checks each one's SHA-256 against \code{build.json} at startup. \\
+\addlinespace
+Deploy & Install scripts checked out GitHub's \code{releases/latest} tag before running trusted verifier code. & Clone \code{main} first; \code{deploy/nullbin} checks ancestry, release publication, and the tag's \code{gitsign} signature before checkout. \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+% ============================================================================
+\section{Quantitative Analysis and Evaluation}
+\label{sec:eval}
+% ============================================================================
+
+\subsection{Padm\'e Size Padding and Wire Overhead}
+Table~\ref{tab:padme} reports exact v2 blob sizes (Eq.~\eqref{eq:blobsize})
+and overhead percentages across payload sizes from 0\,B to
+$100\,\text{MiB}+1$, and Figure~\ref{fig:padme} plots the exact worst- and
+best-case overhead over the same range. Every table row that also appears in
+\code{nullbin\_vectors.json} matches it; the rows for 1,048,577\,B and
+$100\,\text{MiB}+1$ are computed from Eq.~\eqref{eq:blobsize}. Below the
+$16\,\text{KiB}$ floor, all short pastes share an identical 16,451\,B footprint.
+Immediately above the floor ($16\,\text{KiB}+1$), worst-case total wire overhead
+peaks at \textbf{6.65\%} (6.24\% Padm\'e + 0.41\% framing). At $64\,\text{KiB}+1$,
+$s$ increments from 4 to 5, halving the worst-case overhead to \textbf{3.26\%}
+(3.12\% Padm\'e + 0.13\% framing), and at $100\,\text{MiB}$ exact total framing
+overhead is just \textbf{0.032\%}. Within the default $100\,\text{MiB}$ server
+limit, the largest valid padded stream is $98\,\text{MiB}$ (102,793,422\,B wire
+size); within the $2\,\text{GiB}$ hard ceiling, it is $2{,}016\,\text{MiB}$
+(2,114,606,638\,B wire size).
+
+\begin{table}[t]
+\centering
+\caption{Exact Paste v2 Padm\'e sizes and wire overhead ($m = 16\,\text{KiB}$, $C = 64\,\text{KiB}$).}
+\label{tab:padme}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}r r r r r@{}}
+\toprule
+\textbf{Stream $n$ (B)} & \textbf{Padded $P(n)$} & \textbf{Frames} & \textbf{Blob $B(n)$} & \textbf{Wire Ovhd.} \\
+\midrule
+0 & 16,384 & 1 & 16,451 & (floor) \\
+16,384 & 16,384 & 1 & 16,451 & 0.41\% \\
+16,385 & 17,408 & 1 & 17,475 & \textbf{6.65\%} \\
+32,768 & 32,768 & 1 & 32,835 & 0.20\% \\
+32,769 & 34,816 & 1 & 34,883 & 6.45\% \\
+65,536 & 65,536 & 1 & 65,603 & 0.10\% \\
+65,537 & 67,584 & 2 & 67,672 & \textbf{3.26\%} \\
+131,072 & 131,072 & 2 & 131,160 & 0.07\% \\
+131,073 & 135,168 & 3 & 135,277 & 3.21\% \\
+1,000,000 & 1,015,808 & 16 & 1,016,190 & 1.62\% \\
+1,048,577 & 1,081,344 & 17 & 1,081,747 & 3.16\% \\
+104,857,600 & 104,857,600 & 1,600 & 104,891,246 & 0.03\% \\
+104,857,601 & 106,954,752 & 1,632 & 106,989,070 & 2.03\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth,
+  height=5.2cm,
+  xmode=log,
+  log basis x=2,
+  xmin=16384, xmax=134217728,
+  ymin=0, ymax=10.5,
+  ytick={0,2,4,6},
+  xtick={16384, 65536, 1048576, 16777216, 104857600},
+  xticklabels={16K, 64K, 1M, 16M, 100M},
+  xlabel={Unpadded Stream Size $n$ (bytes, $\log_2$ scale)},
+  ylabel={Total Wire Overhead (\%)},
+  grid=both,
+  major grid style={gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize},
+  legend style={font=\scriptsize, at={(0.98,0.97)}, anchor=north east, fill=white, fill opacity=0.9, text opacity=1, draw=none},
+]
+% Exact worst case at each n: overhead at the first size of every Padme step
+\addplot[thin, blue!75!black, const plot mark left, mark=none] coordinates {
+  (16385,6.652) (17409,6.261) (18433,5.913) (19457,5.602) (20481,5.322) (21505,5.069) (22529,4.838) (23553,4.628) (24577,4.435) (25601,4.258) (26625,4.094) (27649,3.942) (28673,3.801) (29697,3.670) (30721,3.548) (31745,3.434) (32769,6.451) (34817,6.072) (36865,5.734) (38913,5.433) (40961,5.161) (43009,4.915) (45057,4.692) (47105,4.488) (49153,4.301) (51201,4.129) (53249,3.970) (55297,3.823) (57345,3.686) (59393,3.559) (61441,3.441) (63489,3.330) (65537,3.258) (67585,3.159) (69633,3.066) (71681,2.978) (73729,2.896) (75777,2.817) (77825,2.743) (79873,2.673) (81921,2.606) (83969,2.543) (86017,2.482) (88065,2.424) (90113,2.369) (92161,2.317) (94209,2.266) (96257,2.218) (98305,2.172) (100353,2.127) (102401,2.085) (104449,2.044) (106497,2.005) (108545,1.967) (110593,1.931) (112641,1.895) (114689,1.862) (116737,1.829) (118785,1.797) (120833,1.767) (122881,1.737) (124929,1.709) (126977,1.681) (129025,1.655) (131073,3.207) (135169,3.110) (139265,3.019) (143361,2.932) (147457,2.851) (151553,2.774) (155649,2.701) (159745,2.632) (163841,2.566) (167937,2.503) (172033,2.444) (176129,2.387) (180225,2.333) (184321,2.281) (188417,2.231) (192513,2.184) (196609,2.149) (200705,2.105) (204801,2.063) (208897,2.023) (212993,1.984) (217089,1.946) (221185,1.910) (225281,1.875) (229377,1.842) (233473,1.810) (237569,1.778) (241665,1.748) (245761,1.719) (249857,1.691) (253953,1.664) (258049,1.637) (262145,3.182) (270337,3.086) (278529,2.995) (286721,2.909) (294913,2.829) (303105,2.752) (311297,2.680) (319489,2.611) (327681,2.552) (335873,2.490) (344065,2.431) (352257,2.374) (360449,2.320) (368641,2.269) (376833,2.219) (385025,2.172) (393217,2.132) (401409,2.089) (409601,2.047) (417793,2.007) (425985,1.968) (434177,1.931) (442369,1.895) (450561,1.861) (458753,1.832) (466945,1.800) (475137,1.769) (483329,1.739) (491521,1.710) (499713,1.682) (507905,1.655) (516097,1.629) (524289,3.170) (540673,3.074) (557057,2.983) (573441,2.898) (589825,2.821) (606209,2.745) (622593,2.673) (638977,2.604) (655361,2.542) (671745,2.480) (688129,2.421) (704513,2.365) (720897,2.314) (737281,2.263) (753665,2.213) (770049,2.166) (786433,2.124) (802817,2.080) (819201,2.039) (835585,1.999) (851969,1.963) (868353,1.926) (884737,1.890) (901121,1.856) (917505,1.825) (933889,1.793) (950273,1.762) (966657,1.732) (983041,1.705) (999425,1.677) (1015809,1.650) (1032193,1.624) (1048577,3.163) (1081345,3.067) (1114113,2.979) (1146881,2.894) (1179649,2.815) (1212417,2.739) (1245185,2.669) (1277953,2.600) (1310721,2.537) (1343489,2.475) (1376257,2.418) (1409025,2.362) (1441793,2.309) (1474561,2.258) (1507329,2.210) (1540097,2.163) (1572865,2.120) (1605633,2.076) (1638401,2.036) (1671169,1.996) (1703937,1.959) (1736705,1.922) (1769473,1.888) (1802241,1.853) (1835009,1.821) (1867777,1.789) (1900545,1.760) (1933313,1.730) (1966081,1.702) (1998849,1.674) (2031617,1.648) (2064385,1.622) (2097153,3.160) (2162689,3.065) (2228225,2.976) (2293761,2.892) (2359297,2.813) (2424833,2.737) (2490369,2.666) (2555905,2.599) (2621441,2.535) (2686977,2.474) (2752513,2.415) (2818049,2.360) (2883585,2.307) (2949121,2.257) (3014657,2.208) (3080193,2.162) (3145729,2.117) (3211265,2.075) (3276801,2.034) (3342337,1.995) (3407873,1.957) (3473409,1.921) (3538945,1.886) (3604481,1.852) (3670017,1.820) (3735553,1.788) (3801089,1.758) (3866625,1.729) (3932161,1.700) (3997697,1.673) (4063233,1.647) (4128769,1.621) (4194305,3.159) (4325377,3.064) (4456449,2.975) (4587521,2.891) (4718593,2.812) (4849665,2.737) (4980737,2.665) (5111809,2.598) (5242881,2.534) (5373953,2.473) (5505025,2.415) (5636097,2.359) (5767169,2.306) (5898241,2.256) (6029313,2.207) (6160385,2.161) (6291457,2.117) (6422529,2.074) (6553601,2.033) (6684673,1.994) (6815745,1.956) (6946817,1.920) (7077889,1.885) (7208961,1.851) (7340033,1.819) (7471105,1.788) (7602177,1.757) (7733249,1.728) (7864321,1.700) (7995393,1.672) (8126465,1.646) (8257537,1.620) (8388609,3.159) (8650753,3.064) (8912897,2.975) (9175041,2.891) (9437185,2.811) (9699329,2.736) (9961473,2.665) (10223617,2.597) (10485761,2.533) (10747905,2.472) (11010049,2.414) (11272193,2.359) (11534337,2.306) (11796481,2.255) (12058625,2.207) (12320769,2.161) (12582913,2.116) (12845057,2.074) (13107201,2.033) (13369345,1.994) (13631489,1.956) (13893633,1.920) (14155777,1.885) (14417921,1.851) (14680065,1.819) (14942209,1.787) (15204353,1.757) (15466497,1.728) (15728641,1.700) (15990785,1.672) (16252929,1.646) (16515073,1.620) (16777217,3.158) (17301505,3.064) (17825793,2.974) (18350081,2.890) (18874369,2.811) (19398657,2.736) (19922945,2.665) (20447233,2.597) (20971521,2.533) (21495809,2.472) (22020097,2.414) (22544385,2.359) (23068673,2.306) (23592961,2.255) (24117249,2.207) (24641537,2.161) (25165825,2.116) (25690113,2.074) (26214401,2.033) (26738689,1.994) (27262977,1.956) (27787265,1.920) (28311553,1.885) (28835841,1.851) (29360129,1.818) (29884417,1.787) (30408705,1.757) (30932993,1.728) (31457281,1.699) (31981569,1.672) (32505857,1.646) (33030145,1.620) (33554433,3.158) (34603009,3.063) (35651585,2.974) (36700161,2.890) (37748737,2.811) (38797313,2.736) (39845889,2.665) (40894465,2.597) (41943041,2.533) (42991617,2.472) (44040193,2.414) (45088769,2.358) (46137345,2.306) (47185921,2.255) (48234497,2.207) (49283073,2.160) (50331649,2.116) (51380225,2.074) (52428801,2.033) (53477377,1.994) (54525953,1.956) (55574529,1.920) (56623105,1.885) (57671681,1.851) (58720257,1.818) (59768833,1.787) (60817409,1.757) (61865985,1.728) (62914561,1.699) (63963137,1.672) (65011713,1.646) (66060289,1.620) (67108865,3.158) (69206017,3.063) (71303169,2.974) (73400321,2.890) (75497473,2.811) (77594625,2.736) (79691777,2.665) (81788929,2.597) (83886081,2.533) (85983233,2.472) (88080385,2.414) (90177537,2.358) (92274689,2.306) (94371841,2.255) (96468993,2.207) (98566145,2.160) (100663297,2.116) (102760449,2.074) (104857601,2.033)
+};
+\addlegendentry{Worst case (first size of each step)}
+\addplot[densely dotted, thick, black!70, mark=*, mark size=0.9pt] coordinates {
+  (16384,0.409) (32768,0.204) (65536,0.102) (131072,0.067) (262144,0.050) (524288,0.041) (1048576,0.036) (2097152,0.034) (4194304,0.033) (8388608,0.033) (16777216,0.032) (33554432,0.032) (67108864,0.032) (104857600,0.032)
+};
+\addlegendentry{Best case (exact step size; framing only)}
+\addplot[dashed, red!75!black, domain=65536:134217728, samples=2] {3.3};
+\addlegendentry{3.3\% bound ($n > 64$\,KiB)}
+\end{axis}
+\end{tikzpicture}
+\caption{Exact Paste v2 wire overhead (Padm\'e padding + 46\,B header + 21\,B/frame) from $16\,\text{KiB}$ to $100\,\text{MiB}+1$. Within each Padm\'e step the overhead falls from the plotted worst case (one byte past a step boundary) to the framing-only floor, giving $2^{s}$ teeth per octave; the worst case halves at $64\,\text{KiB}$ when $s = \lfloor \log_2 e \rfloor + 1$ goes from 4 to 5.}
+\label{fig:padme}
+\end{figure}
+
+\subsection{Null Chat Record-Budget Scaling (\texorpdfstring{$N = 2 \dots 20$}{N = 2..20})}
+Because each room is capped at $R_{\max} = 1{,}000$ records, onboarding and
+key-rotation overhead directly bound usable message capacity $M(N)$. With zero
+churn, setup plus $N-1$ joins require $S(N) = 2 + 3(N-1) = 3N - 1$ control
+records (\code{join}, \code{room}, \code{invite}, \code{join}, \code{admit}).
+When members join sequentially, the $k$-th joiner ($k = 1 \dots N-1$) triggers
+$k$ deliveries from existing members plus 1 delivery from the joiner, totaling
+$K_{\text{seq}}(N) = \sum_{k=1}^{N-1}(k+1) = \frac{N^2 + N - 2}{2}$ \code{keys}
+records. I compare three regimes:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Batch Join (Upper Bound):} All $N$ members join together and
+        post 1 \code{keys} + 1 \code{box} record each: $O_{\text{batch}}(N) = 5N - 1$;
+        subsequent rekeys cost 1 \code{keys} per 50 messages (stride 51).
+  \item \textbf{Sequential Join, Burst:} Sequential \code{keys} with 1 initial
+        \code{box} rotation per member: $O_{\text{seq}}(N) = \frac{N^2 + 9N - 4}{2}$
+        (stride 51).
+  \item \textbf{Sequential Join, Spaced ($>3$\,min waves + spaced rekeys):}
+        Each arrival wave and each 50-message rekey also triggers recipient
+        \code{box} rotations: $O_{\text{spaced}}(N) = N^2 + 4N - 3$ (stride
+        $50 + N$ per 50-message epoch).
+\end{enumerate}
+For a single dominant sender (worst-case rekey cadence, 1 rekey per 50
+messages) with remaining budget $R = 1{,}000 - O(N)$ and epoch stride $\Delta$,
+the exact maximum message count is
+\begin{multline}
+  M_{\max}(R, \Delta) = 50\left\lfloor \frac{R-1}{\Delta} \right\rfloor \\[-2pt]
+  + \min\!\Bigl(((R-1) \bmod \Delta) + 1,\; 50\Bigr).
+  \label{eq:roomcap}
+\end{multline}
+(When traffic is spread evenly across $N$ speakers, per-sender chains amortize
+rekeys—for $N=20$ under batch joins, all 901 remaining records fit without
+post-onboarding rekeys.) The model also excludes idle receipt-only \code{seen}
+records: each tab that has read new messages may emit at most one per 10\,min
+after 2\,min of silence, and none once the room holds 800 records, so a room
+that chats in bursts separated by idle gaps loses up to one record per member
+per idle 10-minute window from $M(N)$, while the last 200 records remain
+reserved for messages and control records. Table~\ref{tab:roomcap} and Figure~\ref{fig:roomcap}
+show exact single-sender capacities for $N \in [2, 20]$, explaining
+analytically why a 5-person room retains $\sim 900$ usable messages (873--957)
+whereas a full 20-person room retains 383 messages under spaced joins with
+spaced \code{box} rekeys (513 if chat bursts after spaced joins, and 699 under
+burst sequential joins).
+
+\begin{table}[t]
+\centering
+\caption{Null Chat control overhead and usable message capacity $M(N)$ under the 1,000-record cap (zero churn).}
+\label{tab:roomcap}
+\scriptsize
+\begin{tabular}{@{}r r r r r r r@{}}
+\toprule
+$N$ & $S(N)$ & $K_{\text{seq}}$ & $O_{\text{spaced}}$ & $M_{\text{batch}}$ & $M_{\text{seq}}$ & $M_{\text{spaced}}$ \\
+\midrule
+2 & 5 & 2 & 9 & 972 & 972 & 953 \\
+3 & 8 & 5 & 18 & 967 & 965 & 928 \\
+5 & 14 & 14 & 42 & 957 & 949 & 873 \\
+8 & 23 & 35 & 93 & 943 & 916 & 787 \\
+10 & 29 & 54 & 137 & 933 & 890 & 723 \\
+12 & 35 & 77 & 189 & 923 & 859 & 655 \\
+15 & 44 & 119 & 282 & 908 & 806 & 553 \\
+18 & 53 & 170 & 393 & 894 & 745 & 450 \\
+20 & 59 & 209 & 477 & 884 & 699 & 383 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.97\columnwidth,
+  height=4.8cm,
+  xmin=2, xmax=20,
+  ymin=300, ymax=1020,
+  xtick={2,5,8,10,12,15,18,20},
+  xlabel={Active Room Participants $N$},
+  ylabel={Usable Messages $M(N)$},
+  grid=both,
+  major grid style={gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize},
+  legend style={font=\scriptsize, at={(0.03,0.05)}, anchor=south west},
+]
+\addplot[thick, teal!80!black, mark=triangle*, mark size=1.5pt] coordinates {
+  (2,972) (3,967) (5,957) (8,943) (10,933) (12,923) (15,908) (18,894) (20,884)
+};
+\addlegendentry{Batch join (upper bound)}
+
+\addplot[thick, blue!75!black, mark=*, mark size=1.4pt] coordinates {
+  (2,972) (3,965) (5,949) (8,916) (10,890) (12,859) (15,806) (18,745) (20,699)
+};
+\addlegendentry{Sequential join (burst chat)}
+
+\addplot[thick, red!75!black, dashed, mark=square*, mark size=1.3pt] coordinates {
+  (2,953) (3,928) (5,873) (8,787) (10,723) (12,655) (15,553) (18,450) (20,383)
+};
+\addlegendentry{Spaced joins + spaced \code{box} rekeys}
+\end{axis}
+\end{tikzpicture}
+\caption{Usable Null Chat messages vs.\ group size $N \in [2, 20]$ under the 1,000-record ceiling (Eq.~\eqref{eq:roomcap}, single-sender rekey bound). Quadratic sequential key-delivery overhead ($\Theta(N^2)$) bounds large rooms while keeping small rooms ($N \le 5$) near 900 messages.}
+\label{fig:roomcap}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\caption{Architectural comparison of Nullbin against related encrypted sharing and group-messaging systems.}
+\label{tab:related}
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabularx}{\textwidth}{@{}l Y C{1.9cm} C{1.7cm} C{1.9cm} C{2.0cm} C{1.9cm}@{}}
+\toprule
+\textbf{System} & \textbf{Scope} & \textbf{No DB / accounts} & \textbf{Size padding} & \textbf{CLI (no R1)} & \textbf{Forward-secret chat} & \textbf{Formal model} \\
+\midrule
+PrivateBin & Browser encrypted pastebin & Yes (DB opt.) & No & 3rd-party & No & None known \\
+Send / \code{ffsend} & Expiring E2EE file transfer & No (Redis) & No & Yes (\code{ffsend}) & No & None known \\
+Signal & Persistent account E2EE chat & No (accts/DB) & No (80\,B pad) & Native apps & Yes (ratchet/SK) & 2-party~\cite{signalformal} \\
+MLS (RFC~9420) & Group key-agreement protocol & App-defined & App pad & n/a & Yes (TreeKEM) & Not surveyed \\
+Matrix / Element & Federated persistent chat & No (accts/DB) & No & Clients & Partial & Partial~\cite{matrixformal} \\
+\textbf{Nullbin} & \textbf{Ephemeral Paste + Null Chat} & \textbf{Yes} & \textbf{Yes (v2)} & \textbf{Yes (static Go)} & \textbf{Yes (v3, $N\le 20$)} & \textbf{Core (ProVerif)} \\
+\bottomrule
+\multicolumn{7}{@{}p{\textwidth}@{}}{\scriptsize Notes: PrivateBin has no user accounts, stores pastes on the filesystem by default with an optional SQL database, and compresses with zlib before AES-GCM without padding; its CLIs (e.g., PBinCLI) are third-party~\cite{privatebin}. Send's server keeps upload metadata in Redis~\cite{firefoxsend}; \code{ffsend} encrypts on the client~\cite{ffsend}. Before both one-to-one and group encryption, Signal-Android and Signal-Desktop append a \code{0x80} terminator and zero-fill the plaintext to one byte short of a multiple of 80\,B, leaving room for the cipher's own padding byte~\cite{signalsrc}. MLS is a protocol rather than an application: it relies on an Authentication Service and a Delivery Service whose design (centralized or not, with or without accounts) is left to the deployment, and its encrypted messages carry a padding field whose length the application chooses~\cite{rfc9420}. Megolm uses AES-256-CBC with PKCS\#7 padding (16\,B blocks) and, per its specification, offers only ``partial'' forward secrecy~\cite{matrixspec}; Albrecht et al.\ formally analyze Matrix's cryptographic core and find that its state sharing conflicts with forward and post-compromise security~\cite{matrixformal}. Synapse, the reference Matrix homeserver, stores its state in SQLite or PostgreSQL~\cite{synapse}.}
+\end{tabularx}
+\end{table*}
+
+\begin{table}[!tbp]
+\centering
+\caption{Empirical runtime, artifact, verification, and fuzzing measurements (AMD Ryzen~7 7840HS, 32\,GiB RAM). Crypto rows: median of twenty runs (each a median of 5), min--max in brackets.}
+\label{tab:bench}
+\scriptsize
+\renewcommand{\code}[1]{\texttt{#1}}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\columnwidth}{@{}Y r@{}}
+\toprule
+\textbf{Benchmark / Artifact} & \textbf{Measured Result} \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Cryptographic Runtime (100\,MiB stream; Chrome 157 WASM)}} \\
+Argon2id (256\,MiB, $t{=}3, p{=}1$) --- CLI & 528.5\,ms [429--732] \\
+Argon2id (256\,MiB, $t{=}3, p{=}1$) --- Chrome & 729.7\,ms [657--814] \\
+\code{secretstream} enc.\ (CLI) & 441.1\,MiB/s [300--493] \\
+\code{secretstream} enc.\ (Chrome) & 167.7\,MiB/s [143--190] \\
+\code{secretstream} dec.\ (CLI, direct) & 461.8\,MiB/s [335--527] \\
+\code{secretstream} dec.\ (CLI, \code{stallReader}) & 426.2\,MiB/s [317--491] \\
+\code{secretstream} dec.\ (Chrome, \code{Blob.stream}) & 185.2\,MiB/s [174--221] \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Artifact Footprint (\texttt{linux/amd64} stripped; GNU \texttt{gzip -9} in parens)}} \\
+\code{nullbin} API (\code{-tags=api}) / combined & 7.50 / 9.32\,MiB \\
+\code{nullbin-cli} static binary & 7.23\,MiB \\
+\code{app.js} (incl.\ libsodium WASM) & 738.1\,KiB (260.5\,KiB) \\
+\code{app.css} / \code{index.html} & 286.0 / 54.4\,KiB (41.8 / 12.5) \\
+Non-test LOC: Go server / Web TS / CLI & 6.2k / 10.5k / 6.6k \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{ProVerif 2.05 wall time (35 queries, 32.0\,s total)}} \\
+\code{outsider.pv} / \code{member.pv} (9 / 9 queries) & 8.4\,s / 12.9\,s \\
+\code{password.pv} / \code{split.pv} (10 / 7 queries) & 9.6\,s / 1.1\,s \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Fuzzing Throughput (20\,s, 16-worker Go; Node \texttt{room-fuzz})}} \\
+\code{FuzzHandler} (HTTP / storage / rooms) & $\approx$18.5k execs/s \\
+\code{ClientIP} / \code{ParseChunkIndex} / \code{ValidID} & 76k / 91k / 234k/s \\
+\code{ParseLink} / \code{ParsePrefix} / \code{DecodeBlob} & 346k / 217k / 231k/s \\
+\code{FuzzSanitizeFilename} & $\approx$86k execs/s \\
+\code{room-fuzz.test.ts} (100 hostile rooms) & 3,083 applies/s (7.08\,s) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Empirical Runtime and Artifact Measurements}
+All measurements below come from one session on an AMD Ryzen~7 7840HS
+(8~cores / 16~threads, 32\,GiB RAM, Windows~11 x64) against the
+commits named in \S\ref{sec:intro}, using the toolchain the server pins for
+its builds (Go~1.27.4, Node~v26.13.1), headless Chrome~157.0.8103.79 driven
+by the repository's
+\code{playwright-core}, and the ProVerif~2.05 Docker image. Each crypto
+benchmark uses an exact $100\,\text{MiB}$ padded stream ($104{,}857{,}600$\,B,
+1,600 frames) and produced the same $104{,}891{,}246$\,B blob in both
+runtimes. CLI figures come from the released code paths
+(\code{DeriveMasterKey}, \code{NewV2EncryptReader}, \code{OpenBlob}, and
+\code{client.Read}'s \code{stallReader}) reading from memory; browser figures
+come from \code{web/src/crypto.ts} (\code{deriveKey}, \code{preparePaste},
+\code{openPaste}) bundled with the repository's esbuild, with decryption
+reading the blob through a \code{Blob.stream()} rather than the network. Each
+run (a fresh Go test process, or a fresh Chrome page) takes the median of
+five warm repetitions after one discarded warm-up, and Table~\ref{tab:bench}
+reports the median of twenty such runs with the min--max range. Run-to-run
+variation is large: CLI Argon2id medians ranged from 429 to 732\,ms (interquartile range
+483--548\,ms) on this laptop, so the cross-runtime ratios below are
+indicative rather than precise. Go fuzz rates are averages over fresh 20\,s runs from the
+seed corpus with 16 workers; they depend strongly on corpus state and run
+length, so they are order-of-magnitude figures. ProVerif times are wall-clock
+per model and include about 1\,s of container start-up each.
+
+
+\paragraph{Observations.}
+(1)~For Argon2id ($m{=}256$\,MiB), Chrome WASM (729.7\,ms) is about
+$1.38\times$ slower than native Go (528.5\,ms), though the two ranges
+overlap ($0.90$--$1.90\times$ using the range endpoints); both runtimes unlock in
+under a second while each offline guess still costs hundreds of milliseconds
+and 256\,MiB of memory.
+(2)~For streaming $100\,\text{MiB}$ blobs, native \code{nullbin-cli} encrypts
+at 441.1\,MiB/s, $2.63\times$ Chrome's 167.7\,MiB/s ($1.58$--$3.45\times$
+across the ranges); the browser path also
+copies the file in 1\,MiB \code{Blob.slice} reads and crosses the JS--WASM
+boundary per frame. The CLI decrypts at 461.8\,MiB/s directly with 212.5\,MiB of
+total heap allocation. Wrapping \code{OpenBlob} in \code{client.Read}'s
+\code{stallReader}, which reads through a goroutine-owned buffer zeroed with
+\code{clear(buf)} and arms a per-read timer so a timeout cannot race the
+reader, adds 113.9\,MiB of short-lived allocations (326.4\,MiB total; both
+allocation totals were identical in every run) and lowers decryption by
+7.7\% to 426.2\,MiB/s (317--491\,MiB/s across runs), still $19.8\times$ to
+$30.7\times$ the server's 16\,MiB/s default download cap.
+(3)~Static binaries stay under 10\,MiB stripped (\code{nullbin-cli}: 7.23\,MiB;
+API-only \code{nullbin}: 7.50\,MiB; combined with embedded frontend: 9.32\,MiB), and the complete
+web client transfers in 314.7\,KiB with GNU \code{gzip -9} (260.5\,KiB JS +
+41.8\,KiB CSS + 12.5\,KiB HTML).
+(4)~All 35 ProVerif queries across the four models finish in 32.0\,s of wall
+time including container start-up, fast enough to rerun the full symbolic
+regression on every commit (the pinned commit's CI does not; a later
+commit adds a CI job that checks all 35 results). Go's fuzzers reach roughly $10^4$\,execs/s
+against the full HTTP/storage stack (\code{FuzzHandler}) and $10^5$\,execs/s
+on parsers, and \code{room-fuzz.test.ts} applies 3,083 hostile records per
+second (14.1 full 5-party hostile rooms/s).
+
+% ============================================================================
+\section{Related Work and Conclusion}
+\label{sec:related}
+% ============================================================================
+
+Table~\ref{tab:related} compares Nullbin with existing encrypted sharing and
+messaging systems. Browser pastebins such as PrivateBin~\cite{privatebin} and Send/\code{ffsend}~\cite{firefoxsend,ffsend}
+need no accounts but do not hide payload length, have no formal protocol
+models that I am aware of, and offer no forward-secret group messaging.
+Signal's two-party protocol core has been formally analyzed by Cohn-Gordon
+et al.~\cite{signalformal}, while practically exploitable flaws were found
+across Matrix's cryptographic subprotocols and the Element
+client~\cite{matrixvulns}. MLS~\cite{rfc9420} standardizes group key
+agreement for groups ranging from two to thousands, with forward secrecy and
+post-compromise security, using a tree-based design that supports
+asynchronous key establishment; it leaves its Authentication and Delivery
+Services to the surrounding application. Nullbin chooses a narrower
+application profile: small, bounded rooms with short lifetimes and
+memory-only server state.
+
+\paragraph{Conclusion.}
+Nullbin shows that end-to-end encrypted sharing and group chat, with a chat
+core modeled in ProVerif, can be built without databases, accounts, JavaScript
+frameworks, or large dependency graphs. It gets there by putting hard bounds
+on every server resource, refusing feature combinations that would weaken a
+security property, applying the same hostile-content defenses in the browser
+and the terminal, and building and updating releases reproducibly with
+Sigstore verification. The server is compact; most of the TCB, including all
+of the cryptography and protocol state, lives in the clients and their
+libraries (Table~\ref{tab:bench}). The whole stack, from the wire format to
+the deployed host, is designed to be independently audited.
+
+\paragraph{Disclosure.}
+I designed and implemented Nullbin, and this paper evaluates my own software.
+Nullbin has not yet had an independent security audit. Every
+measurement and model in this paper can be rerun from the pinned commits
+using the scripts, recorded results, and step-by-step checks in
+\url{https://github.com/jacobzymet/nullbin-paper}.
+{\footnotesize
+\begin{thebibliography}{99}
+\bibitem{padme} K.\ Nikitin, L.\ Barman, W.\ Lueks, M.\ Underwood, J.-P.\ Hubaux, and B.\ Ford, ``Reducing Metadata Leakage from Encrypted Files and Communication with PURBs,'' \emph{Proceedings on Privacy Enhancing Technologies}, 2019(4):6--33, 2019.
+\bibitem{proverif} B.\ Blanchet, ``Modeling and Verifying Security Protocols with the Applied Pi Calculus and ProVerif,'' \emph{Foundations and Trends in Privacy and Security}, 1(1--2):1--135, 2016.
+\bibitem{trojansource} N.\ Boucher and R.\ Anderson, ``Trojan Source: Invisible Vulnerabilities,'' \emph{32nd USENIX Security Symposium}, pp.~6507--6524, 2023 (CVE-2021-42574).
+\bibitem{rfc7693} M.-J.\ Saarinen and J.-P.\ Aumasson, ``The BLAKE2 Cryptographic Hash and Message Authentication Code (MAC),'' IETF RFC~7693, 2015.
+\bibitem{rfc8439} Y.\ Nir and A.\ Langley, ``ChaCha20 and Poly1305 for IETF Protocols,'' IETF RFC~8439, 2018.
+\bibitem{rfc9106} A.\ Biryukov, D.\ Dinu, D.\ Khovratovich, and S.\ Josefsson, ``Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications,'' IETF RFC~9106, 2021.
+\bibitem{rfc7748} A.\ Langley, M.\ Hamburg, and S.\ Turner, ``Elliptic Curves for Security,'' IETF RFC~7748, 2016.
+\bibitem{rfc8032} S.\ Josefsson and I.\ Liusvaara, ``Edwards-Curve Digital Signature Algorithm (EdDSA),'' IETF RFC~8032, 2017.
+\bibitem{xchacha} S.\ Arciszewski, ``XChaCha: eXtended-nonce ChaCha and AEAD\_XChaCha20\_Poly1305,'' IRTF CFRG Internet-Draft \texttt{draft-irtf-cfrg-xchacha-03}, January 2020 (expired; not an RFC), \url{https://datatracker.ietf.org/doc/draft-irtf-cfrg-xchacha/}.
+\bibitem{keycommit} A.\ Albertini, T.\ Duong, S.\ Gueron, S.\ K\"olbl, A.\ Luykx, and S.\ Schmieg, ``How to Abuse and Fix Authenticated Encryption Without Key Commitment,'' \emph{31st USENIX Security Symposium}, pp.~3291--3308, 2022.
+\bibitem{rfc9420} R.\ Barnes, B.\ Beurdouche, R.\ Robert, J.\ Millican, E.\ Omara, and K.\ Cohn-Gordon, ``The Messaging Layer Security (MLS) Protocol,'' IETF RFC~9420, 2023.
+\bibitem{libsodium} F.\ Denis, ``libsodium Documentation: Encrypted Streams and File Encryption (\texttt{secretstream}),'' \url{https://doc.libsodium.org/secret-key_cryptography/secretstream}.
+\bibitem{privatebin} PrivateBin Project, ``PrivateBin: A minimalist, open source online pastebin,'' \url{https://privatebin.info/}.
+\bibitem{firefoxsend} Mozilla, ``Firefox Send'' (discontinued September 2020; repository archived), \url{https://github.com/mozilla/send}.
+\bibitem{ffsend} T.\ Vis\'ee, ``ffsend,'' command-line client for Send, \url{https://github.com/timvisee/ffsend}.
+\bibitem{signaldocs} Signal, ``Technical Information: Specifications and Software Libraries for Developers,'' \url{https://signal.org/docs/}.
+\bibitem{signalsrc} Signal, Signal-Android \texttt{PushTransportDetails.java} (commit \texttt{2dd5703}) and Signal-Desktop \texttt{OutgoingMessage.preload.ts} (commit \texttt{01e5971}), accessed November 2026, \url{https://github.com/signalapp/Signal-Android/blob/2dd57038758b7630c028dcfd5eaf4e27acc0b11a/lib/libsignal-service/src/main/java/org/whispersystems/signalservice/internal/push/PushTransportDetails.java} and \url{https://github.com/signalapp/Signal-Desktop/blob/01e59719454fec204b3f7902fb663d68419848c9/ts/textsecure/OutgoingMessage.preload.ts}.
+\bibitem{signalformal} K.\ Cohn-Gordon, C.\ Cremers, B.\ Dowling, L.\ Garratt, and D.\ Stebila, ``A Formal Security Analysis of the Signal Messaging Protocol,'' \emph{IEEE EuroS\&P}, pp.~451--466, 2017.
+\bibitem{matrixspec} The Matrix.org Foundation, ``Matrix Specification,'' \url{https://spec.matrix.org/}.
+\bibitem{synapse} Element, ``Synapse Documentation: Using Postgres,'' \url{https://element-hq.github.io/synapse/latest/postgres.html}.
+\bibitem{matrixvulns} M.\ R.\ Albrecht, S.\ Celi, B.\ Dowling, and D.\ Jones, ``Practically-exploitable Cryptographic Vulnerabilities in Matrix,'' \emph{IEEE S\&P}, pp.~164--181, 2023.
+\bibitem{matrixformal} M.\ R.\ Albrecht, B.\ Dowling, and D.\ Jones, ``Device-Oriented Group Messaging: A Formal Cryptographic Analysis of Matrix' Core,'' \emph{IEEE S\&P}, 2024.
+\bibitem{trustedtypes} K.\ Kotowicz (ed.), ``Trusted Types,'' W3C Working Draft, 7 October 2026, \url{https://www.w3.org/TR/trusted-types/}.
+\bibitem{sigstore} Z.\ Newman, J.\ S.\ Meyers, and S.\ Torres-Arias, ``Sigstore: Software Signing for Everybody,'' \emph{ACM CCS}, pp.~2353--2367, 2022.
+\bibitem{reprobuilds} C.\ Lamb and S.\ Zacchiroli, ``Reproducible Builds: Increasing the Integrity of Software Supply Chains,'' \emph{IEEE Software}, 39(2):62--70, 2022.
+\bibitem{goosroot} The Go Authors, ``Package os: type Root,'' \url{https://pkg.go.dev/os\#Root}.
+\end{thebibliography}
+}
+
+\end{document}
